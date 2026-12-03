@@ -383,24 +383,42 @@ export function useSkillWorkspace() {
   }, []);
 
   const handoffToTasks = useCallback((payload: Omit<TaskHandoffPayload, 'id'>) => {
-    const bestModel = suggestBestModel(payload.contextText ?? '');
+    const bestModel = payload.targetModel || selectedModel || suggestBestModel(payload.contextText ?? '');
     setSelectedModel(bestModel);
 
-    const modelInstructions =
-      bestModel === 'gpt-astra-6'
-        ? '\n[SMART_MODEL_ROUTER: GPT-6 Astra — Max Agentic Reasoning & Computer Use (Auto-Selected for Agentic Workflow)]'
-        : bestModel === 'claude-sonnet-5'
-          ? '\n[SMART_MODEL_ROUTER: Claude Sonnet 5 — Maximum Code Cleanliness & Natural Inference (Auto-Selected for Code & Architecture)]'
-          : bestModel === 'gemini-3-pro'
-            ? '\n[SMART_MODEL_ROUTER: Gemini 3 Pro — Massive Context Multimodal Ingestion (Auto-Selected for Asset & Context Task)]'
-            : bestModel === 'deepseek-v4-pro'
-              ? '\n[SMART_MODEL_ROUTER: DeepSeek V4 Pro — Open-Weight High-Performance Math & Logic (Auto-Selected for Math/Performance Task)]'
-              : `\n[SMART_MODEL_ROUTER: Auto-Selected Frontier Model ${bestModel} for Cost/Token Optimization]`;
+    let outputFormat: TaskHandoffPayload['outputFormat'] = 'unified-diff';
+    let modelInstructions = '';
 
-    const enhancedContext = (payload.contextText ?? '') + modelInstructions;
-    setHandoffPayload({ ...payload, contextText: enhancedContext, id: Date.now() });
+    if (bestModel.includes('o3') || bestModel.includes('deepseek-v4-pro') || bestModel.includes('fable')) {
+      outputFormat = 'reasoning-o';
+      modelInstructions = `[MODEL_SPECIFIC_DIRECTIVE: O3 / DeepSeek Reasoning Mode — Internal CoT required, strict math/physics constraints, zero filler, explicit complexity bounds].`;
+    } else if (bestModel.includes('flash') || bestModel.includes('haiku') || bestModel.includes('Luna') || bestModel.includes('lite')) {
+      outputFormat = 'micro-dsl';
+      modelInstructions = `[MODEL_SPECIFIC_DIRECTIVE: Micro-DSL Token-Saving Format — Use tags [DIAG], [PLAN], [DIFF], [VERIF]. Max 3 bullet plans].`;
+    } else if (bestModel.includes('sonnet') || bestModel.includes('opus')) {
+      outputFormat = 'unified-diff';
+      modelInstructions = `[MODEL_SPECIFIC_DIRECTIVE: Claude Architectural Mode — Clean decoupled FSM, strict signature checks, unified diff patch format].`;
+    } else {
+      outputFormat = 'unified-diff';
+      modelInstructions = `[MODEL_SPECIFIC_DIRECTIVE: Frontier Agentic Mode (${bestModel}) — Autonomous file patching, locked signature validation, zero GC alloc rules].`;
+    }
+
+    const enhancedContext = [
+      payload.contextText ?? '',
+      `---`,
+      modelInstructions,
+    ].filter(Boolean).join('\n');
+
+    setHandoffPayload({
+      ...payload,
+      targetModel: bestModel,
+      modelSpecificInstructions: modelInstructions,
+      outputFormat,
+      contextText: enhancedContext,
+      id: Date.now(),
+    });
     setActiveTab('tasks');
-  }, []);
+  }, [selectedModel]);
 
   const handoffToLab = useCallback((payload: Omit<TaskHandoffPayload, 'id'>) => {
     setHandoffPayload({ ...payload, id: Date.now() });

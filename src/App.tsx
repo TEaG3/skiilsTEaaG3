@@ -392,6 +392,7 @@ export default function App() {
               selectedModel={selectedModel}
               onSelectModel={setSelectedModel}
               onStartChatGptLab={() => setActiveTab('lab')}
+              onHandoffToTasks={handoffToTasks}
             />
           )}
 

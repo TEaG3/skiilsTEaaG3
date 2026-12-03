@@ -23,6 +23,7 @@ interface MultiAiExporterProps {
   selectedModel: string;
   onSelectModel: (model: string) => void;
   onStartChatGptLab: () => void;
+  onHandoffToTasks?: (payload: { contextText?: string; targetModel?: string; sourceLabelAr?: string }) => void;
 }
 
 const FRONTIER_MODELS_FOR_EXPORT = [
@@ -54,6 +55,7 @@ export function MultiAiExporter({
   selectedModel,
   onSelectModel,
   onStartChatGptLab,
+  onHandoffToTasks,
 }: MultiAiExporterProps) {
   const [activeTarget, setActiveTarget] = useState<ExportTargetId>('chatgpt-direct');
   const [copiedPrimary, setCopiedPrimary] = useState(false);
@@ -156,7 +158,38 @@ export function MultiAiExporter({
           </p>
         </div>
 
-        <div className="flex flex-wrap items-center gap-2.5 shrink-0">
+        <div className="flex flex-wrap items-center gap-3 shrink-0">
+          <div className="flex items-center gap-2 bg-slate-50 dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl px-3 py-1.5">
+            <span className="text-xs font-semibold text-slate-700 dark:text-slate-300">النموذج:</span>
+            <select
+              value={selectedModel}
+              onChange={(e) => onSelectModel(e.target.value)}
+              className="rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 px-2 py-1 text-xs font-semibold text-slate-900 dark:text-slate-100 focus:outline-none"
+            >
+              {FRONTIER_MODELS_FOR_EXPORT.map((m) => (
+                <option key={m.id} value={m.id}>
+                  {m.name}
+                </option>
+              ))}
+            </select>
+          </div>
+
+          {onHandoffToTasks && (
+            <button
+              type="button"
+              onClick={() =>
+                onHandoffToTasks({
+                  contextText: compiled.content,
+                  targetModel: selectedModel,
+                  sourceLabelAr: `تصدير متعدد لنموذج ${selectedModel}`,
+                })
+              }
+              className="inline-flex items-center gap-1.5 rounded-lg border border-blue-700 bg-blue-50 dark:bg-blue-950/40 px-3.5 py-2 text-xs font-semibold text-blue-900 dark:text-blue-200 hover:bg-blue-100 dark:hover:bg-blue-950 whitespace-nowrap shrink-0"
+            >
+              <span>تمرير التصدير لمنشئ المهام</span>
+            </button>
+          )}
+
           <button
             type="button"
             onClick={downloadZipPack}

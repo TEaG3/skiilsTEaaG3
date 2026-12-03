@@ -82,6 +82,9 @@ export interface TaskHandoffPayload {
   contextText?: string;
   pastedResponse?: string;
   sourceLabelAr?: string;
+  targetModel?: string;
+  modelSpecificInstructions?: string;
+  outputFormat?: 'micro-dsl' | 'unified-diff' | 'standard' | 'reasoning-o';
 }
 
 export interface SkillRule {
