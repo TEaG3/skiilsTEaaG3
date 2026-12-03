@@ -7,6 +7,9 @@ import {
   FileCode2,
   FlaskConical,
   Gamepad2,
+  Gauge,
+  GitBranch,
+  Globe,
   Moon,
   SlidersHorizontal,
   Sun,
@@ -16,9 +19,12 @@ import { useState } from 'react';
 import { AlgorithmsCompatibilityView } from './components/AlgorithmsCompatibilityView';
 import { AiRoutingIntelligence } from './components/AiRoutingIntelligence';
 import { ChatGptLab } from './components/ChatGptLab';
+import { CommunityTemplatesHub } from './components/CommunityTemplatesHub';
+import { DependencyPipelineEditor } from './components/DependencyPipelineEditor';
 import { InteractiveGamePlayground } from './components/InteractiveGamePlayground';
 import { ModelsAndToolsDashboard } from './components/ModelsAndToolsDashboard';
 import { MultiAiExporter } from './components/MultiAiExporter';
+import { PerformanceBenchmarkReporter } from './components/PerformanceBenchmarkReporter';
 import { RenderBudgetCalculator } from './components/RenderBudgetCalculator';
 import { RulebookInspector } from './components/RulebookInspector';
 import { SkillConfigurator } from './components/SkillConfigurator';
@@ -32,6 +38,9 @@ const NAV_ITEMS: { id: ActiveTab; label: string; icon: typeof SlidersHorizontal 
   { id: 'playground', label: 'صانع الألعاب والعوالم', icon: Gamepad2 },
   { id: 'library', label: 'مكتبة المهارات', icon: BookOpen },
   { id: 'tasks', label: 'منشئ المهام', icon: Wand2 },
+  { id: 'pipelines', label: 'سلاسل العمل (DAG)', icon: GitBranch },
+  { id: 'benchmark', label: 'مقارنة الأداء', icon: Gauge },
+  { id: 'community', label: 'قوالب المجتمع', icon: Globe },
   { id: 'routing', label: 'ذكاء التوجيه', icon: Compass },
   { id: 'models', label: 'النماذج والتثبيت', icon: Cpu },
   { id: 'config', label: 'تخصيص والقواعد', icon: SlidersHorizontal },
@@ -382,6 +391,33 @@ export default function App() {
               allSkills={allSkills}
               selectedModel={selectedModel}
               onSelectModel={setSelectedModel}
+            />
+          )}
+
+          {activeTab === 'pipelines' && (
+            <DependencyPipelineEditor
+              config={config}
+              allSkills={allSkills}
+              onHandoffToTasks={handoffToTasks}
+            />
+          )}
+
+          {activeTab === 'community' && (
+            <CommunityTemplatesHub
+              config={config}
+              allSkills={allSkills}
+              onAddCustomSkill={addCustomSkill}
+              onHandoffToTasks={handoffToTasks}
+            />
+          )}
+
+          {activeTab === 'benchmark' && (
+            <PerformanceBenchmarkReporter
+              config={config}
+              allSkills={allSkills}
+              selectedModel={selectedModel}
+              onNavigateToTasks={() => setActiveTab('tasks')}
+              onNavigateToConfig={() => setActiveTab('config')}
             />
           )}
 

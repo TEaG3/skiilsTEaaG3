@@ -26,7 +26,10 @@ export type ActiveTab =
   | 'lab'
   | 'routing'
   | 'models'
-  | 'playground';
+  | 'playground'
+  | 'benchmark'
+  | 'pipelines'
+  | 'community';
 export type ConfigSubView = 'settings' | 'rules' | 'algorithms' | 'calculator';
 export type ThemeMode = 'light' | 'dark';
 

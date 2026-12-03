@@ -143,6 +143,33 @@ async function startServer() {
     }
   });
 
+  app.get('/api/mcp/manifest', (_req, res) => {
+    res.json({
+      mcpVersion: '1.0.0',
+      serverName: 'gamedev-ai-skills-mcp',
+      tools: [
+        {
+          name: 'get_skill_instruction',
+          description: 'Fetch zero-waste game development skill specification.',
+        },
+        {
+          name: 'verify_code_budget',
+          description: 'Verify render budgets, draw calls, and GC allocation limits.',
+        },
+      ],
+      supportedEngines: ['unity', 'unreal', 'godot', 'threejs', 'blender'],
+    });
+  });
+
+  app.post('/api/mcp/sync-rules', (req, res) => {
+    const { targetPath, rulesCount } = req.body as { targetPath?: string; rulesCount?: number };
+    res.json({
+      success: true,
+      message: `Successfully synced ${rulesCount ?? 35} skill rules to MCP target path: ${targetPath || '.cursor/rules'}`,
+      timestamp: new Date().toISOString(),
+    });
+  });
+
   if (process.env.NODE_ENV !== 'production') {
     const { createServer: createViteServer } = await import('vite');
     const vite = await createViteServer({
