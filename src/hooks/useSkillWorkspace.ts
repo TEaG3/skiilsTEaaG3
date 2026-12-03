@@ -3,14 +3,20 @@ import { SKILL_MODULES } from '../data/skillModules';
 import { STANDALONE_SKILLS } from '../data/standaloneSkills';
 import type {
   EngineTarget,
+  ModelProfileId,
   OutputLanguage,
   PlatformTarget,
   SkillConfig,
   StandaloneSkill,
   StrictnessMode,
   TaskHandoffPayload,
+  TokenCompressionMode,
 } from '../types/skill';
-import { compileSkillForTarget, estimateTokenCount } from '../utils/skillCompiler';
+import {
+  compileSkillForTarget,
+  estimateTokenCount,
+  estimateTokenSavingsPct,
+} from '../utils/skillCompiler';
 
 export type ActiveTab = 'library' | 'tasks' | 'config' | 'export' | 'lab';
 export type ConfigSubView = 'settings' | 'rules' | 'algorithms' | 'calculator';
@@ -24,6 +30,8 @@ const VALID_ENGINES: EngineTarget[] = ['universal', 'unity', 'unreal', 'godot', 
 const VALID_STRICTNESS: StrictnessMode[] = ['balanced', 'zero-waste', 'aaa-studio'];
 const VALID_LANGUAGES: OutputLanguage[] = ['en-canonical', 'bilingual', 'ar-only'];
 const VALID_PLATFORMS: PlatformTarget[] = ['mobile', 'pc-console', 'webgl'];
+const VALID_MODEL_PROFILES: ModelProfileId[] = ['universal', 'reasoning', 'compact-local', 'coding-ide'];
+const VALID_COMPRESSIONS: TokenCompressionMode[] = ['standard', 'compact', 'ultra-lean'];
 const VALID_MODULE_IDS = new Set(SKILL_MODULES.map((m) => m.id));
 
 export const DEFAULT_SKILL_CONFIG: SkillConfig = {
@@ -33,11 +41,14 @@ export const DEFAULT_SKILL_CONFIG: SkillConfig = {
   platform: 'pc-console',
   targetFps: 60,
   drawCallBudget: 1200,
+  modelProfile: 'universal',
+  tokenCompression: 'compact',
   diffFirstOnly: true,
   includeEngineConventions: true,
   includeFewShotExamples: true,
   enabledModuleIds: SKILL_MODULES.map((m) => m.id),
   customStudioRule: '',
+  perSkillHardening: {},
 };
 
 export function sanitizeSkillConfig(raw: unknown): SkillConfig | null {
@@ -70,6 +81,15 @@ export function sanitizeSkillConfig(raw: unknown): SkillConfig | null {
     ? candidate.enabledModuleIds.filter((id): id is string => typeof id === 'string' && VALID_MODULE_IDS.has(id))
     : DEFAULT_SKILL_CONFIG.enabledModuleIds;
 
+  const modelProfile = VALID_MODEL_PROFILES.includes(candidate.modelProfile as ModelProfileId)
+    ? (candidate.modelProfile as ModelProfileId)
+    : DEFAULT_SKILL_CONFIG.modelProfile;
+  const tokenCompression = VALID_COMPRESSIONS.includes(
+    candidate.tokenCompression as TokenCompressionMode
+  )
+    ? (candidate.tokenCompression as TokenCompressionMode)
+    : DEFAULT_SKILL_CONFIG.tokenCompression;
+
   return {
     engine,
     strictness,
@@ -77,6 +97,8 @@ export function sanitizeSkillConfig(raw: unknown): SkillConfig | null {
     platform,
     targetFps,
     drawCallBudget,
+    modelProfile,
+    tokenCompression,
     diffFirstOnly:
       typeof candidate.diffFirstOnly === 'boolean'
         ? candidate.diffFirstOnly
@@ -93,7 +115,28 @@ export function sanitizeSkillConfig(raw: unknown): SkillConfig | null {
       enabledModuleIds.length > 0 ? enabledModuleIds : DEFAULT_SKILL_CONFIG.enabledModuleIds,
     customStudioRule:
       typeof candidate.customStudioRule === 'string' ? candidate.customStudioRule : '',
+    perSkillHardening: sanitizePerSkillHardening(candidate.perSkillHardening),
   };
+}
+
+function sanitizePerSkillHardening(raw: unknown): Record<string, string[]> {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return {};
+  const result: Record<string, string[]> = {};
+  for (const [key, val] of Object.entries(raw as Record<string, unknown>)) {
+    if (typeof key !== 'string' || !Array.isArray(val)) continue;
+    const cleanRules = Array.from(
+      new Set(
+        val
+          .filter((item): item is string => typeof item === 'string')
+          .map((item) => item.trim())
+          .filter(Boolean)
+      )
+    );
+    if (cleanRules.length > 0) {
+      result[key] = cleanRules;
+    }
+  }
+  return result;
 }
 
 export function useSkillWorkspace() {
@@ -181,6 +224,11 @@ export function useSkillWorkspace() {
     [chatGptSkill]
   );
 
+  const tokenSavingsPct = useMemo(
+    () => estimateTokenSavingsPct(config, allSkills),
+    [config, allSkills]
+  );
+
   const activeRuleCount = useMemo(
     () =>
       SKILL_MODULES.filter((m) => config.enabledModuleIds.includes(m.id)).reduce(
@@ -205,8 +253,26 @@ export function useSkillWorkspace() {
     });
   }, []);
 
-  const hardenSkillRules = useCallback((newRules: string[]) => {
+  const hardenSkillRules = useCallback((newRules: string[], targetSkillId?: string) => {
     setConfig((prev) => {
+      if (targetSkillId && targetSkillId !== 'master') {
+        const current = prev.perSkillHardening[targetSkillId] ?? [];
+        const merged = [...current];
+        for (const rule of newRules) {
+          const clean = rule.trim();
+          if (clean && !merged.includes(clean)) {
+            merged.push(clean);
+          }
+        }
+        return {
+          ...prev,
+          perSkillHardening: {
+            ...prev.perSkillHardening,
+            [targetSkillId]: merged,
+          },
+        };
+      }
+
       const existingLines = prev.customStudioRule
         .split('\n')
         .map((l) => l.trim())
@@ -219,6 +285,21 @@ export function useSkillWorkspace() {
         }
       }
       return { ...prev, customStudioRule: merged.join('\n') };
+    });
+  }, []);
+
+  const removeHardenedSkillRule = useCallback((skillId: string, ruleIndex: number) => {
+    setConfig((prev) => {
+      const current = prev.perSkillHardening[skillId];
+      if (!current) return prev;
+      const nextList = current.filter((_, i) => i !== ruleIndex);
+      const nextMap = { ...prev.perSkillHardening };
+      if (nextList.length === 0) {
+        delete nextMap[skillId];
+      } else {
+        nextMap[skillId] = nextList;
+      }
+      return { ...prev, perSkillHardening: nextMap };
     });
   }, []);
 
@@ -260,8 +341,10 @@ export function useSkillWorkspace() {
     deleteCustomSkill,
     toggleModule,
     hardenSkillRules,
+    removeHardenedSkillRule,
     chatGptSkill,
     tokenEstimate,
+    tokenSavingsPct,
     activeRuleCount,
     handoffPayload,
     handoffToTasks,

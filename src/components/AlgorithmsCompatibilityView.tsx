@@ -5,14 +5,16 @@ import {
   ENGINE_EQUIVALENCE_TABLE,
   GAMEDEV_ALGORITHMS,
 } from '../data/algorithmPatterns';
+import { copyTextToClipboard } from '../utils/fileActions';
 
 export function AlgorithmsCompatibilityView() {
   const [copiedId, setCopiedId] = useState<string | null>(null);
 
   const handleCopy = async (id: string, text: string) => {
-    await navigator.clipboard.writeText(text);
-    setCopiedId(id);
-    window.setTimeout(() => setCopiedId(null), 1800);
+    if (await copyTextToClipboard(text)) {
+      setCopiedId(id);
+      window.setTimeout(() => setCopiedId(null), 1800);
+    }
   };
 
   return (
@@ -146,7 +148,7 @@ export function AlgorithmsCompatibilityView() {
       <section className="space-y-4">
         <div className="flex items-baseline justify-between">
           <h2 className="text-base font-bold text-slate-900 dark:text-slate-100">
-            03. توافق حزمة المشروع مع برامج الذكاء الصناعي (8 منصات)
+            03. توافق حزمة المشروع مع برامج وموديلات الذكاء الصناعي ({AI_PLATFORM_COMPATIBILITY.length} منصة وموديل)
           </h2>
           <span className="text-xs text-slate-500 dark:text-slate-400">
             جميع الملفات مضمنة في حزمة الـ ZIP

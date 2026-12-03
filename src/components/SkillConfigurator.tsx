@@ -4,19 +4,23 @@ import { SKILL_MODULES } from '../data/skillModules';
 import { sanitizeSkillConfig } from '../hooks/useSkillWorkspace';
 import type {
   EngineTarget,
+  ModelProfileId,
   OutputLanguage,
   PlatformTarget,
   SkillConfig,
   StandaloneSkill,
   StrictnessMode,
+  TokenCompressionMode,
 } from '../types/skill';
 import { downloadBlobFile } from '../utils/fileActions';
+import { estimateTokenSavingsPct } from '../utils/skillCompiler';
 import { analyzeSkillConfig } from '../utils/skillDiagnostics';
 
 interface SkillConfiguratorProps {
   config: SkillConfig;
   allSkills: StandaloneSkill[];
   onChange: (next: SkillConfig) => void;
+  onRemoveHardenedRule?: (skillId: string, ruleIndex: number) => void;
   onReset: () => void;
   onGoToExport: () => void;
   onGoToLab: () => void;
@@ -61,16 +65,63 @@ const LANGUAGES: { id: OutputLanguage; label: string }[] = [
   { id: 'ar-only', label: 'عربي بالكامل' },
 ];
 
+const MODEL_PROFILES: { id: ModelProfileId; label: string; desc: string }[] = [
+  {
+    id: 'universal',
+    label: 'شامل متوازن (GPT-4o/5 · Claude · Gemini)',
+    desc: 'صياغة قياسية واضحة تناسب معظم النماذج السحابية وبرامج البرمجة.',
+  },
+  {
+    id: 'reasoning',
+    label: 'نماذج التفكير (o3/o4 · DeepSeek R1 · Thinking)',
+    desc: 'قيود صلبة وعقد مخرجات محدد بدون أمثلة مطولة قد تشتت سلاسل التفكير.',
+  },
+  {
+    id: 'coding-ide',
+    label: 'محررات البرمجة والوكلاء (Cursor · Aider · Continue · Junie)',
+    desc: 'مهيأ للتعديل الجزئي المباشر والبحث السريع داخل المستودعات الكبيرة.',
+  },
+  {
+    id: 'compact-local',
+    label: 'النماذج المحلية والخفيفة (Ollama · Qwen · Llama · Flash-Lite)',
+    desc: 'لغة DSL فائقة الاختصار تحافظ على القواعد ضمن سياق محدود وتوفر ~70% من التوكنات.',
+  },
+];
+
+const COMPRESSION_MODES: { id: TokenCompressionMode; label: string; desc: string }[] = [
+  {
+    id: 'standard',
+    label: 'قياسي كامل',
+    desc: 'تفصيل كامل للقواعد والأمثلة المرجعية وأكبر وضوح لغوي.',
+  },
+  {
+    id: 'compact',
+    label: 'مضغوط متوازن (موصى به)',
+    desc: 'يحذف الحشو والتكرار مع حفظ جميع القواعد والخوارزميات ويوفر ~35–45% من التوكنات.',
+  },
+  {
+    id: 'ultra-lean',
+    label: 'توفير أقصى (Micro-DSL)',
+    desc: 'أقل استهلاك ممكن للتوكنات في المدخلات والمخرجات للنماذج المحلية والجلسات الطويلة.',
+  },
+];
+
 export function SkillConfigurator({
   config,
   allSkills,
   onChange,
+  onRemoveHardenedRule,
   onReset,
   onGoToExport,
   onGoToLab,
 }: SkillConfiguratorProps) {
   const diagnostics = useMemo(
     () => analyzeSkillConfig(config, allSkills),
+    [config, allSkills]
+  );
+
+  const tokenSavingsPct = useMemo(
+    () => estimateTokenSavingsPct(config, allSkills),
     [config, allSkills]
   );
 
@@ -476,11 +527,87 @@ export function SkillConfigurator({
         </div>
       </section>
 
+      {/* Model Compatibility & Token Compression */}
+      <section className="rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 p-6 space-y-5">
+        <div className="flex flex-col gap-1 sm:flex-row sm:items-baseline sm:justify-between">
+          <h2 className="text-base font-semibold text-slate-900 dark:text-slate-100">
+            04. توافق الموديلات وضغط استهلاك التوكنات
+          </h2>
+          <span className="text-xs font-semibold text-emerald-700 dark:text-emerald-400 tabular-nums">
+            {tokenSavingsPct > 0
+              ? `توفير حالي: ~${tokenSavingsPct}% من التوكنات مقارنة بالوضع القياسي`
+              : 'الوضع القياسي الكامل (بدون ضغط)'}
+          </span>
+        </div>
+
+        <div className="grid grid-cols-1 gap-6 lg:grid-cols-12">
+          <div className="space-y-2.5 lg:col-span-7">
+            <p className="text-xs font-medium text-slate-700 dark:text-slate-300">
+              ملف الموديل المستهدف
+            </p>
+            <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-2">
+              {MODEL_PROFILES.map((profile) => {
+                const selected = config.modelProfile === profile.id;
+                return (
+                  <button
+                    key={profile.id}
+                    type="button"
+                    onClick={() => onChange({ ...config, modelProfile: profile.id })}
+                    className={`flex flex-col items-start rounded-xl border p-3.5 text-right transition-colors ${
+                      selected
+                        ? 'border-blue-700 dark:border-blue-500 bg-blue-50/50 dark:bg-blue-950/30'
+                        : 'border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-slate-950 hover:border-slate-300 dark:hover:border-slate-700'
+                    }`}
+                  >
+                    <span className="text-xs font-semibold text-slate-900 dark:text-slate-100">
+                      {profile.label}
+                    </span>
+                    <span className="mt-1 text-[11px] leading-relaxed text-slate-600 dark:text-slate-400">
+                      {profile.desc}
+                    </span>
+                  </button>
+                );
+              })}
+            </div>
+          </div>
+
+          <div className="space-y-2.5 lg:col-span-5">
+            <p className="text-xs font-medium text-slate-700 dark:text-slate-300">
+              مستوى ضغط التوكنات
+            </p>
+            <div className="space-y-2">
+              {COMPRESSION_MODES.map((mode) => {
+                const selected = config.tokenCompression === mode.id;
+                return (
+                  <button
+                    key={mode.id}
+                    type="button"
+                    onClick={() => onChange({ ...config, tokenCompression: mode.id })}
+                    className={`flex w-full flex-col items-start rounded-xl border p-3 text-right transition-colors ${
+                      selected
+                        ? 'border-blue-700 dark:border-blue-500 bg-blue-50/50 dark:bg-blue-950/30'
+                        : 'border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-slate-950 hover:border-slate-300 dark:hover:border-slate-700'
+                    }`}
+                  >
+                    <span className="text-xs font-semibold text-slate-900 dark:text-slate-100">
+                      {mode.label}
+                    </span>
+                    <span className="mt-0.5 text-[11px] leading-relaxed text-slate-600 dark:text-slate-400">
+                      {mode.desc}
+                    </span>
+                  </button>
+                );
+              })}
+            </div>
+          </div>
+        </div>
+      </section>
+
       {/* Active Modules Toggle */}
       <section className="space-y-4">
         <div className="flex items-baseline justify-between">
           <h2 className="text-base font-semibold text-slate-900 dark:text-slate-100">
-            04. الوحدات المفعلة داخل المهارة
+            05. الوحدات المفعلة داخل المهارة
           </h2>
           <span className="text-xs text-slate-500 dark:text-slate-400 tabular-nums">
             {config.enabledModuleIds.length} من {SKILL_MODULES.length} وحدات مفعلة
@@ -534,7 +661,7 @@ export function SkillConfigurator({
             htmlFor="custom-studio-rule"
             className="text-base font-semibold text-slate-900 dark:text-slate-100"
           >
-            05. قواعد إضافية خاصة بمشروعك (تُحدّث تلقائياً من مختبر الفحص)
+            06. قواعد إضافية خاصة بمشروعك (تُحدّث تلقائياً من مختبر الفحص)
           </label>
           <span className="text-xs text-slate-500 dark:text-slate-400">
             تُحقن في نهاية المهارة المولدة
@@ -548,6 +675,48 @@ export function SkillConfigurator({
           placeholder="مثال: نستخدم Unity 6 URP مع New Input System فقط، ونمنع استخدام أي أصول تتجاوز 5,000 مثلث للشخصيات..."
           className="w-full rounded-lg border border-slate-300 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 p-3 text-sm text-slate-900 dark:text-slate-100 placeholder:text-slate-400 dark:placeholder:text-slate-500 focus:border-blue-700 dark:focus:border-blue-500 focus:bg-white dark:focus:bg-slate-950 focus:outline-none"
         />
+
+        {Object.keys(config.perSkillHardening).length > 0 && (
+          <div className="space-y-2 border-t border-slate-100 dark:border-slate-800 pt-4">
+            <p className="text-xs font-semibold text-slate-800 dark:text-slate-200">
+              قواعد التقسية الموجهة لكل مهارة (تُحقن في المهارة المعنية فقط لتوفير التوكن)
+            </p>
+            <div className="space-y-2">
+              {Object.entries(config.perSkillHardening).map(([skillId, rules]) => {
+                const skillObj = allSkills.find((s) => s.id === skillId);
+                return (
+                  <div
+                    key={skillId}
+                    className="rounded-lg border border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-slate-950 p-3 space-y-1.5"
+                  >
+                    <p className="text-xs font-bold text-slate-900 dark:text-slate-100">
+                      {skillObj ? `${skillObj.index}. ${skillObj.nameAr}` : skillId}
+                    </p>
+                    {rules.map((rule, rIdx) => (
+                      <div
+                        key={rIdx}
+                        className="flex items-center justify-between gap-2 text-[11px] text-slate-700 dark:text-slate-300"
+                      >
+                        <span dir="ltr" className="font-mono-code">
+                          {rule}
+                        </span>
+                        {onRemoveHardenedRule && (
+                          <button
+                            type="button"
+                            onClick={() => onRemoveHardenedRule(skillId, rIdx)}
+                            className="text-rose-700 dark:text-rose-400 hover:underline whitespace-nowrap shrink-0"
+                          >
+                            حذف
+                          </button>
+                        )}
+                      </div>
+                    ))}
+                  </div>
+                );
+              })}
+            </div>
+          </div>
+        )}
       </section>
     </div>
   );

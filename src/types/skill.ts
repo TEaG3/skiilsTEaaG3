@@ -12,6 +12,14 @@ export type OutputLanguage = 'en-canonical' | 'bilingual' | 'ar-only';
 
 export type PlatformTarget = 'mobile' | 'pc-console' | 'webgl';
 
+export type ModelProfileId =
+  | 'universal'
+  | 'reasoning'
+  | 'compact-local'
+  | 'coding-ide';
+
+export type TokenCompressionMode = 'standard' | 'compact' | 'ultra-lean';
+
 export type ExportTargetId =
   | 'chatgpt-direct'
   | 'chatgpt-custom-instructions'
@@ -23,7 +31,12 @@ export type ExportTargetId =
   | 'windsurf-rules'
   | 'gemini-md'
   | 'copilot-instructions'
-  | 'clinerules';
+  | 'clinerules'
+  | 'aider-conventions'
+  | 'continue-rules'
+  | 'junie-guidelines'
+  | 'reasoning-o-system'
+  | 'compact-local-system';
 
 export type StandaloneFormatId =
   | 'skill-md'
@@ -97,11 +110,14 @@ export interface SkillConfig {
   platform: PlatformTarget;
   targetFps: 30 | 60 | 120;
   drawCallBudget: number;
+  modelProfile: ModelProfileId;
+  tokenCompression: TokenCompressionMode;
   diffFirstOnly: boolean;
   includeEngineConventions: boolean;
   includeFewShotExamples: boolean;
   enabledModuleIds: string[];
   customStudioRule: string;
+  perSkillHardening: Record<string, string[]>;
 }
 
 export interface SkillDiagnostic {

@@ -3,6 +3,19 @@ export interface ZipFileEntry {
   content: string;
 }
 
+export interface ZipEntryChecksum {
+  path: string;
+  bytes: number;
+  crc32: string;
+}
+
+export interface ZipBuildResult {
+  blob: Blob;
+  totalBytes: number;
+  fileCount: number;
+  checksums: ZipEntryChecksum[];
+}
+
 const CRC_TABLE = (() => {
   const table = new Uint32Array(256);
   for (let i = 0; i < 256; i++) {
@@ -15,7 +28,7 @@ const CRC_TABLE = (() => {
   return table;
 })();
 
-function crc32(bytes: Uint8Array): number {
+export function computeCrc32(bytes: Uint8Array): number {
   let crc = 0xffffffff;
   for (let i = 0; i < bytes.length; i++) {
     crc = CRC_TABLE[(crc ^ bytes[i]) & 0xff] ^ (crc >>> 8);
@@ -23,25 +36,57 @@ function crc32(bytes: Uint8Array): number {
   return (crc ^ 0xffffffff) >>> 0;
 }
 
-export function buildZipBlob(entries: ZipFileEntry[]): Blob {
+export function crc32HexFromText(text: string): string {
+  const bytes = new TextEncoder().encode(text);
+  return computeCrc32(bytes).toString(16).padStart(8, '0');
+}
+
+function getDosTimestamp(): { time: number; date: number } {
+  const now = new Date();
+  const year = Math.max(1980, now.getFullYear());
+  const dosTime =
+    ((now.getHours() & 0x1f) << 11) |
+    ((now.getMinutes() & 0x3f) << 5) |
+    ((now.getSeconds() >> 1) & 0x1f);
+  const dosDate =
+    (((year - 1980) & 0x7f) << 9) |
+    (((now.getMonth() + 1) & 0x0f) << 5) |
+    (now.getDate() & 0x1f);
+  return { time: dosTime, date: dosDate };
+}
+
+export function buildZipBlobWithReport(entries: ZipFileEntry[]): ZipBuildResult {
   const encoder = new TextEncoder();
   const localParts: Uint8Array[] = [];
   const centralParts: Uint8Array[] = [];
+  const checksums: ZipEntryChecksum[] = [];
+  const { time: dosTime, date: dosDate } = getDosTimestamp();
   let offset = 0;
+  let totalPayloadBytes = 0;
 
-  for (const entry of entries) {
-    const nameBytes = encoder.encode(entry.path);
+  const sortedEntries = [...entries].sort((a, b) => a.path.localeCompare(b.path));
+
+  for (const entry of sortedEntries) {
+    const normalizedPath = entry.path.replace(/^\/+/, '');
+    const nameBytes = encoder.encode(normalizedPath);
     const dataBytes = encoder.encode(entry.content);
-    const crc = crc32(dataBytes);
+    const crc = computeCrc32(dataBytes);
+
+    checksums.push({
+      path: normalizedPath,
+      bytes: dataBytes.length,
+      crc32: crc.toString(16).padStart(8, '0'),
+    });
+    totalPayloadBytes += dataBytes.length;
 
     const localHeader = new Uint8Array(30 + nameBytes.length);
     const lv = new DataView(localHeader.buffer);
     lv.setUint32(0, 0x04034b50, true);
     lv.setUint16(4, 20, true);
     lv.setUint16(6, 0x0800, true); // UTF-8 filename flag
-    lv.setUint16(8, 0, true); // Store (no compression)
-    lv.setUint16(10, 0, true);
-    lv.setUint16(12, 0, true);
+    lv.setUint16(8, 0, true); // Store (deterministic lossless)
+    lv.setUint16(10, dosTime, true);
+    lv.setUint16(12, dosDate, true);
     lv.setUint32(14, crc, true);
     lv.setUint32(18, dataBytes.length, true);
     lv.setUint32(22, dataBytes.length, true);
@@ -58,8 +103,8 @@ export function buildZipBlob(entries: ZipFileEntry[]): Blob {
     cv.setUint16(6, 20, true);
     cv.setUint16(8, 0x0800, true);
     cv.setUint16(10, 0, true);
-    cv.setUint16(12, 0, true);
-    cv.setUint16(14, 0, true);
+    cv.setUint16(12, dosTime, true);
+    cv.setUint16(14, dosDate, true);
     cv.setUint32(16, crc, true);
     cv.setUint32(20, dataBytes.length, true);
     cv.setUint32(24, dataBytes.length, true);
@@ -84,13 +129,13 @@ export function buildZipBlob(entries: ZipFileEntry[]): Blob {
   ev.setUint32(0, 0x06054b50, true);
   ev.setUint16(4, 0, true);
   ev.setUint16(6, 0, true);
-  ev.setUint16(8, entries.length, true);
-  ev.setUint16(10, entries.length, true);
+  ev.setUint16(8, sortedEntries.length, true);
+  ev.setUint16(10, sortedEntries.length, true);
   ev.setUint32(12, centralSize, true);
   ev.setUint32(16, offset, true);
   ev.setUint16(20, 0, true);
 
-  return new Blob(
+  const blob = new Blob(
     [
       ...localParts.map((u) => new Uint8Array(u)),
       ...centralParts.map((u) => new Uint8Array(u)),
@@ -98,4 +143,15 @@ export function buildZipBlob(entries: ZipFileEntry[]): Blob {
     ],
     { type: 'application/zip' }
   );
+
+  return {
+    blob,
+    totalBytes: totalPayloadBytes,
+    fileCount: sortedEntries.length,
+    checksums,
+  };
+}
+
+export function buildZipBlob(entries: ZipFileEntry[]): Blob {
+  return buildZipBlobWithReport(entries).blob;
 }

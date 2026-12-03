@@ -1,4 +1,4 @@
-import type { AuditFinding, AuditReport, BenchmarkTest } from '../types/skill';
+import type { AuditFinding, AuditReport, BenchmarkTest, EngineTarget } from '../types/skill';
 
 const FLUFF_PATTERNS = [
   /certainly[!.,]/i,
@@ -18,8 +18,8 @@ const HOT_PATH_ANTIPATTERNS = [
   { pattern: /GameObject\.Find\s*\(/i, label: 'GameObject.Find()' },
   { pattern: /FindObjectOfType/i, label: 'FindObjectOfType()' },
   { pattern: /GetAllActorsOfClass/i, label: 'GetAllActorsOfClass()' },
-  { pattern: /void\s+Update\s*\([\s\S]{0,600}GetComponent</i, label: 'GetComponent<> inside Update()' },
-  { pattern: /_process\s*\([\s\S]{0,600}get_node\(/i, label: 'un-cached get_node() inside _process()' },
+  { pattern: /void\s+(Update|FixedUpdate|LateUpdate)\s*\([\s\S]{0,600}GetComponent</i, label: 'GetComponent<> inside Update/FixedUpdate' },
+  { pattern: /_(physics_)?process\s*\([\s\S]{0,600}get_node\(/i, label: 'un-cached get_node() inside _process()' },
   { pattern: /animate\s*\([\s\S]{0,600}new\s+THREE\.(Vector3|Matrix4|Quaternion)/i, label: 'per-frame THREE math allocation inside animate()' },
   { pattern: /new\s+WaitForSeconds/i, label: 'uncached WaitForSeconds allocation' },
   { pattern: /\.material\.color\s*=/i, label: 'direct .material.color cloning (breaks batching)' },
@@ -29,6 +29,33 @@ const HOT_PATH_ANTIPATTERNS = [
   { pattern: /Physics\.(OverlapSphere|RaycastAll|SphereCastAll)\s*\(/i, label: 'allocating Physics query (prefer NonAlloc)' },
   { pattern: /\basync\s+void\b/, label: 'uncancellable async void method' },
 ];
+
+const ENGINE_CONTAMINATION_RULES: Record<
+  Exclude<EngineTarget, 'universal'>,
+  { pattern: RegExp; foreignEngine: string }[]
+> = {
+  unity: [
+    { pattern: /\b(UPROPERTY|UFUNCTION|AActor|GetWorldTimerManager)\b/, foreignEngine: 'Unreal C++' },
+    { pattern: /\b(func\s+_ready|@onready|MultiMeshInstance3D)\b/, foreignEngine: 'Godot GDScript' },
+    { pattern: /\bimport\s+bpy\b/, foreignEngine: 'Blender bpy' },
+  ],
+  unreal: [
+    { pattern: /\b(MonoBehaviour|SerializeField|GetComponent<)\b/, foreignEngine: 'Unity C#' },
+    { pattern: /\b(func\s+_ready|@onready|func\s+_process)\b/, foreignEngine: 'Godot GDScript' },
+  ],
+  godot: [
+    { pattern: /\b(MonoBehaviour|SerializeField|MaterialPropertyBlock)\b/, foreignEngine: 'Unity C#' },
+    { pattern: /\b(UPROPERTY|UFUNCTION|AActor)\b/, foreignEngine: 'Unreal C++' },
+  ],
+  threejs: [
+    { pattern: /\b(MonoBehaviour|GameObject\.Find|GetComponent<)\b/, foreignEngine: 'Unity C#' },
+    { pattern: /\b(UPROPERTY|AActor)\b/, foreignEngine: 'Unreal C++' },
+  ],
+  blender: [
+    { pattern: /\b(MonoBehaviour|GameObject\.Find)\b/, foreignEngine: 'Unity C#' },
+    { pattern: /\b(UPROPERTY|AActor)\b/, foreignEngine: 'Unreal C++' },
+  ],
+};
 
 const KEYWORD_SYNONYMS: Record<string, string[]> = {
   materialpropertyblock: ['materialpropertyblock', 'instanced', 'sharedmaterial', 'customprimitivedata'],
@@ -61,7 +88,7 @@ const KEYWORD_SYNONYMS: Record<string, string[]> = {
   schemaversion: ['schemaversion', 'version', 'migration', 'dto', 'atomic', 'tmp'],
   sqrmagnitude: ['sqrmagnitude', 'dot(', 'time-slic', 'interval', 'timer', 'squared'],
   canvas: ['canvas', 'raycasttarget', 'dynamic ui', 'static ui', 'تجزئة'],
-  nonalloc: ['nonalloc', 'overlapSphereNonAlloc', 'raycastnonalloc', '0 b gc', 'span'],
+  nonalloc: ['nonalloc', 'overlapspherenonalloc', 'raycastnonalloc', '0 b gc', 'span'],
   netcode: ['server', 'authority', 'prediction', 'reconciliation', 'interpolation', 'tickinput'],
   hitstop: ['hitstop', 'i-frame', 'idamageable', 'hashset', 'startup', 'recovery'],
 };
@@ -96,7 +123,6 @@ function detectQuadraticHotLoop(code: string): boolean {
     code
   );
   if (!hasTickHeader) return false;
-  // Detect nested for/foreach/while inside the snippet
   return /\b(for|foreach|while)\s*\([\s\S]{0,240}\b(for|foreach|while)\s*\(/m.test(code);
 }
 
@@ -110,9 +136,85 @@ function detectShaderBranching(blocks: CodeBlock[]): boolean {
   });
 }
 
+function detectCrossEngineContamination(
+  blocks: CodeBlock[],
+  targetEngine?: EngineTarget
+): string[] {
+  if (!targetEngine || targetEngine === 'universal' || blocks.length === 0) return [];
+  const rules = ENGINE_CONTAMINATION_RULES[targetEngine];
+  if (!rules) return [];
+  const code = blocks.map((b) => b.code).join('\n');
+  const foreignEngines = new Set<string>();
+  for (const r of rules) {
+    if (r.pattern.test(code)) {
+      foreignEngines.add(r.foreignEngine);
+    }
+  }
+  return Array.from(foreignEngines);
+}
+
+function detectUnbalancedDelimiters(blocks: CodeBlock[]): string | null {
+  for (const b of blocks) {
+    if (!b.code.trim()) continue;
+    // Strip strings and line comments before checking balance
+    const cleaned = b.code
+      .replace(/\/\/.*$/gm, '')
+      .replace(/#.*$/gm, '')
+      .replace(/(["'`])(?:\\.|(?!\1).)*\1/g, '');
+    let curly = 0;
+    let parens = 0;
+    for (const ch of cleaned) {
+      if (ch === '{') curly++;
+      else if (ch === '}') curly--;
+      else if (ch === '(') parens++;
+      else if (ch === ')') parens--;
+      if (curly < 0 || parens < 0) {
+        return `عدم توازن الأقواس (${ch}) في كتلة ${b.lang || 'code'}`;
+      }
+    }
+    if (curly !== 0 || parens !== 0) {
+      return `أقواس مفتوحة غير مغلقة ({}:${curly}, ():${parens}) في كتلة ${b.lang || 'code'}`;
+    }
+  }
+  return null;
+}
+
+function detectSuspectEngineApis(blocks: CodeBlock[]): string[] {
+  if (blocks.length === 0) return [];
+  const code = blocks.map((b) => b.code).join('\n');
+  const suspects: string[] = [];
+  const rules: { rx: RegExp; label: string }[] = [
+    { rx: /Physics\.OverlapSphereNonAllocAsync/, label: 'Physics.OverlapSphereNonAllocAsync (غير موجودة)' },
+    { rx: /GameObject\.FindWithComponent/, label: 'GameObject.FindWithComponent (غير موجودة)' },
+    { rx: /MaterialPropertyBlock\.(Apply|Bake)\s*\(/, label: 'MaterialPropertyBlock.Apply (وهمية)' },
+    { rx: /GetAllActorsFast\s*\(/, label: 'GetAllActorsFast (وهمية في Unreal)' },
+    { rx: /\byield\s*\(\s*get_tree\s*\(\)/, label: 'Godot 3 yield() المُلغى في Godot 4 (استخدم await)' },
+  ];
+  for (const r of rules) {
+    if (r.rx.test(code)) suspects.push(r.label);
+  }
+  return suspects;
+}
+
+function detectDanglingCachedRefs(blocks: CodeBlock[]): string[] {
+  if (blocks.length === 0) return [];
+  const code = blocks.map((b) => b.code).join('\n');
+  const missing: string[] = [];
+  const symbols = ['_propBlock', '_waitCached', '_hitBuffer', '_scratchVector3'];
+  for (const sym of symbols) {
+    const uses = (code.match(new RegExp(`\\b${sym}\\b`, 'g')) ?? []).length;
+    const hasDecl = new RegExp(`(?:MaterialPropertyBlock|WaitForSeconds|Collider\\[\\]|const|var|private)\\s+(?:static\\s+|readonly\\s+)*[^;\\n]*\\b${sym}\\b`).test(code);
+    if (uses > 0 && !hasDecl && code.split('\n').length > 6) {
+      missing.push(sym);
+    }
+  }
+  return missing;
+}
+
 export function auditChatGPTResponse(
   responseText: string,
-  benchmark?: BenchmarkTest
+  benchmark?: BenchmarkTest,
+  targetEngine?: EngineTarget
 ): AuditReport {
   const trimmed = responseText.trim();
   const lines = trimmed ? trimmed.split(/\r?\n/) : [];
@@ -122,7 +224,7 @@ export function auditChatGPTResponse(
 
   const findings: AuditFinding[] = [];
 
-  // 1. Fluff & Time-Waste check (check first 3 non-empty prose lines)
+  // 1. Fluff & Time-Waste check
   const proseLines = prose
     .split(/\r?\n/)
     .map((l) => l.trim())
@@ -148,29 +250,29 @@ export function auditChatGPTResponse(
   const hasDiagnosisOrRoot =
     /diagnosis|root cause|bottleneck|التشخيص|السبب الجذري|عنق الزجاجة|المشكلة/i.test(trimmed);
   const hasVerification =
-    /profiler|frame debugger|renderdoc|verify|verification|قياس|التحقق|بروفايلر|اختبار/i.test(trimmed);
+    /profiler|frame debugger|renderdoc|stat unit|stat game|renderer\.info|memory snapshot|unit test|verify|verification|قياس|التحقق|بروفايلر|اختبار/i.test(trimmed);
   const structStatus =
     hasDiagnosisOrRoot && hasVerification ? 'pass' : hasDiagnosisOrRoot || hasVerification ? 'warn' : 'fail';
 
   findings.push({
     id: 'audit-structure',
-    labelAr: 'بروتوكول التشخيص والتحقق',
+    labelAr: 'بروتوكول التشخيص والتحقق القابل للقياس',
     status: structStatus,
     detailAr:
       structStatus === 'pass'
-        ? 'يتضمن الرد تشخيصاً واضحاً للسبب الجذري وخطوة تحقق عملية.'
-        : 'ينقص الرد التشخيص الصريح (CPU/GPU/Architecture) أو خطوة التحقق عبر Profiler / RenderDoc.',
+        ? 'يتضمن الرد تشخيصاً واضحاً للسبب الجذري وخطوة تحقق قياسية (Profiler/RenderDoc/Test).'
+        : 'ينقص الرد التشخيص الصريح (CPU/GPU/Memory) أو أداة التحقق القياسية (Profiler / Frame Debugger / RenderDoc).',
     correctivePrompt:
       structStatus !== 'pass'
-        ? 'State the exact root cause (CPU vs GPU vs Architecture) and add a concrete Profiler / Frame Debugger / RenderDoc verification step.'
+        ? 'State the exact root cause (CPU vs GPU vs Memory) and add a measurable Profiler / Frame Debugger / RenderDoc verification command.'
         : undefined,
     hardeningRule:
       structStatus !== 'pass'
-        ? 'Every technical answer MUST end with an explicit "Verification:" step naming the exact Profiler or RenderDoc metric.'
+        ? 'Every technical answer MUST end with an explicit "Verification:" step naming the exact Profiler, stat command, or RenderDoc metric.'
         : undefined,
   });
 
-  // 3. AST-like Code-Block Hot-Path & Shader Safety Check
+  // 3. Hot-Path & Shader Safety Check
   const codeScope = allCode || trimmed;
   const matchedAntiPatterns = HOT_PATH_ANTIPATTERNS.filter((item) => item.pattern.test(codeScope));
   const silentCatch = /catch\s*(\([^)]*\))?\s*\{\s*\}/m.test(codeScope);
@@ -196,30 +298,65 @@ export function auditChatGPTResponse(
       : undefined,
   });
 
-  // 4. Algorithmic Complexity & Diff-First Discipline Check
+  // 4. Cross-Engine API Purity & Hallucination Check
+  const foreignContamination = detectCrossEngineContamination(blocks, targetEngine);
+  const suspectApis = detectSuspectEngineApis(blocks);
+  if ((targetEngine && targetEngine !== 'universal' && blocks.length > 0) || suspectApis.length > 0) {
+    const hasPurityIssue = foreignContamination.length > 0 || suspectApis.length > 0;
+    findings.push({
+      id: 'audit-engine-purity',
+      labelAr: `نقاء واجهات المحرك ومنع الدوال الوهمية`,
+      status: hasPurityIssue ? 'fail' : 'pass',
+      detailAr: hasPurityIssue
+        ? [
+            foreignContamination.length > 0
+              ? `خلط دوال من محرك أجنبي (${foreignContamination.join('، ')})`
+              : '',
+            suspectApis.length > 0 ? `دوال مشبوهة/مختلقة: ${suspectApis.join('، ')}` : '',
+          ]
+            .filter(Boolean)
+            .join(' · ')
+        : `جميع الكتل البرمجية ملتزمة بـ API المحرك المستهدف (${targetEngine}) دون دوال مختلقة.`,
+      correctivePrompt: hasPurityIssue
+        ? `Use ONLY verified native ${targetEngine || 'target engine'} APIs; remove ${[...foreignContamination, ...suspectApis].join(', ')}.`
+        : undefined,
+      hardeningRule: hasPurityIssue
+        ? `ENGINE PURITY GATE: Never invent engine APIs or mix foreign symbols into ${targetEngine || 'target engine'}.`
+        : undefined,
+    });
+  }
+
+  // 5. Structural AST/Scope Gate: Delimiter Balance, Dangling Refs, Complexity & Completeness
   const hasQuadraticRisk = detectQuadraticHotLoop(codeScope);
   const hasLazyPlaceholder = LAZY_PLACEHOLDER_PATTERNS.some((rx) => rx.test(codeScope));
-  const complexityStatus = hasQuadraticRisk ? 'fail' : hasLazyPlaceholder ? 'warn' : 'pass';
+  const delimiterIssue = detectUnbalancedDelimiters(blocks);
+  const danglingRefs = detectDanglingCachedRefs(blocks);
+  const complexityStatus =
+    hasQuadraticRisk || delimiterIssue ? 'fail' : hasLazyPlaceholder || danglingRefs.length > 0 ? 'warn' : 'pass';
   findings.push({
     id: 'audit-complexity',
-    labelAr: 'الكفاءة الخوارزمية وانضباط التعديل (Diff-First)',
+    labelAr: 'البوابة البنيوية والكفاءة الخوارزمية',
     status: complexityStatus,
-    detailAr: hasQuadraticRisk
-      ? 'تحذير خوارزمي: توجد حلقة متداخلة O(N²) داخل دالة التحديث! استبدلها بـ Spatial Hash أو Time-Slicing.'
-      : hasLazyPlaceholder
-        ? 'تم رصد تعليق كسول (// rest of code)؛ يُفضل إخراج Diff محدد الأسطر.'
-        : 'التعقيد الزمني مقبول دون حلقات متداخلة خطرة في الحلقة الساخنة أو اختصارات كسولة.',
+    detailAr: delimiterIssue
+      ? `خطأ بنيوي: ${delimiterIssue}. تأكد من إغلاق جميع الكتل البرمجية بالكامل.`
+      : hasQuadraticRisk
+        ? 'تحذير خوارزمي: توجد حلقة متداخلة O(N²) داخل دالة التحديث! استبدلها بـ Spatial Hash أو Time-Slicing.'
+        : danglingRefs.length > 0
+          ? `رموز مؤقتة بدون تعريف صريح في الكتلة (${danglingRefs.join(', ')}) — أضف تعريف الحقل لتعمل عند اللصق.`
+          : hasLazyPlaceholder
+            ? 'تم رصد تعليق كسول (// rest of code)؛ يُفضل إخراج Diff محدد الأسطر.'
+            : 'البنية سليمة والأقواس متوازنة والتعقيد الزمني مقبول دون حلقات O(N²).',
     correctivePrompt:
       complexityStatus !== 'pass'
-        ? 'Eliminate O(N^2) nested loops in frame ticks (use Spatial Hash / Time-Slicing) and output clean Diff-First patches with zero lazy placeholder comments.'
+        ? `${delimiterIssue ? 'Fix unbalanced braces/parentheses in code blocks. ' : ''}${danglingRefs.length > 0 ? `Declare helper fields (${danglingRefs.join(', ')}) explicitly. ` : ''}Eliminate O(N^2) nested loops in frame ticks and output complete Diff-First patches.`
         : undefined,
     hardeningRule:
-      hasQuadraticRisk
-        ? 'ALGORITHMIC GATE: Forbid O(N^2) nested loops inside Update/Tick; use Spatial Hash Grid, Swap-Remove, or Time-Slicing.'
+      hasQuadraticRisk || delimiterIssue
+        ? 'STRUCTURAL & ALGORITHMIC GATE: Emit syntactically balanced code blocks and forbid O(N^2) nested loops inside Update/Tick.'
         : undefined,
   });
 
-  // 5. Benchmark-specific keyword coverage
+  // 6. Benchmark-specific keyword coverage
   let matchedChecklistIds: string[] = [];
   if (benchmark) {
     const lower = trimmed.toLowerCase();
@@ -247,7 +384,7 @@ export function auditChatGPTResponse(
     });
   }
 
-  // 6. Signal-to-Noise & Token Economy
+  // 7. Signal-to-Noise & Token Economy
   const fillerLinesCount = lines.filter((line) =>
     FLUFF_PATTERNS.some((rx) => rx.test(line))
   ).length;

@@ -9,7 +9,6 @@ import type {
   StandaloneSkill,
 } from '../types/skill';
 import { packPriorityBlocks, type PriorityBlock } from './tokenBudgeter';
-import { buildZipBlob, type ZipFileEntry } from './zipBuilder';
 
 const ENGINE_LABELS: Record<SkillConfig['engine'], string> = {
   universal: 'Universal Multi-Engine (Unity C# / Unreal C++ / Godot 4 / Three.js / Blender)',
@@ -22,40 +21,40 @@ const ENGINE_LABELS: Record<SkillConfig['engine'], string> = {
 
 const ENGINE_SPECIFIC_RULES: Record<SkillConfig['engine'], string[]> = {
   universal: [
-    'Adapt syntax strictly to the user-specified engine; never mix Unity/Unreal/Godot lifecycle names.',
-    'Map concepts accurately across engines: Awake/_ready/BeginPlay, FixedUpdate/_physics_process/Substep, MaterialPropertyBlock/InstanceUniforms/CustomPrimitiveData, RenderMeshInstanced/MultiMeshInstance3D/HISM/InstancedMesh.',
-    'Keep math/vector conventions explicit (Y-up vs Z-up, left-handed vs right-handed, radians vs degrees).',
+    'Match target engine strictly; never mix Unity/Unreal/Godot lifecycles.',
+    'Map equivalents cleanly: Awake/_ready/BeginPlay, FixedUpdate/_physics_process/Substep, MaterialPropertyBlock/InstanceUniforms/CustomPrimitiveData, RenderMeshInstanced/MultiMesh/HISM/InstancedMesh.',
+    'Keep coordinate axes explicit (Y-up vs Z-up, handedness, radians vs degrees).',
   ],
   unity: [
-    'Use [SerializeField] private over public fields; cache GetComponent in Awake(); prefer TryGetComponent.',
-    'Use CompareTag() instead of tag ==; use WaitForSeconds cached fields; use MaterialPropertyBlock and SRP Batcher-compatible shaders.',
-    'For >1,000 homogeneous entities, recommend Jobs + Burst or Graphics.RenderMeshInstanced.',
+    '[SerializeField] private over public; cache GetComponent in Awake(); prefer TryGetComponent.',
+    'Use CompareTag(), cached WaitForSeconds, MaterialPropertyBlock, SRP Batcher shaders.',
+    'For >1,000 instances use Jobs+Burst or Graphics.RenderMeshInstanced.',
   ],
   unreal: [
-    'Respect UPROPERTY/UFUNCTION reflection, TObjectPtr, TWeakObjectPtr, and Subsystem lifecycles; avoid heavy Blueprint Tick—prefer Timers, Delegates, or C++.',
-    'Use Material Instances (MI_) instead of duplicating master shaders; enforce Nanite/HLOD/Lumen scalability budgets.',
+    'Use UPROPERTY/UFUNCTION, TObjectPtr, TWeakObjectPtr, Subsystems; prefer Timers/Delegates/C++ over Blueprint Tick.',
+    'Use Material Instances (MI_); enforce Nanite/HLOD/Lumen scalability budgets.',
   ],
   godot: [
-    'Use typed GDScript 2.0 (-> void, @export, @onready) and typed Signals; disconnect callables cleanly on _exit_tree.',
-    'Use MultiMeshInstance3D for repeated props, PhysicsServer/RenderingServer only when node overhead bottlenecks.',
+    'Use typed GDScript 2.0 (-> void, @export, @onready) and typed Signals; disconnect on _exit_tree.',
+    'Use MultiMeshInstance3D for repeated props; avoid per-frame get_node().',
   ],
   threejs: [
-    'Reuse Vector3/Matrix4/Quaternion scratch objects outside requestAnimationFrame to prevent GC pauses.',
-    'Use InstancedMesh / BatchedMesh, KTX2/BasisU textures, Draco/Meshopt compression, and dispose geometries/materials/textures explicitly on unmount.',
+    'Hoist Vector3/Matrix4/Quaternion scratch objects outside requestAnimationFrame.',
+    'Use InstancedMesh/BatchedMesh, KTX2/Draco, cap DPR<=2, call .dispose() on unmount.',
   ],
   blender: [
-    'Write idempotent bpy scripts operating on explicit collections/lists rather than fragile UI active_object context.',
-    'Always apply Scale/Rotation, verify manifold normals, pack ORM maps, and export glTF/FBX with target engine forward/up axes.',
+    'Write idempotent bpy scripts over explicit collection lists (never UI active_object).',
+    'Apply Scale/Rotation, verify manifold normals, pack ORM, export glTF/FBX (+Y/+Z check).',
   ],
 };
 
 const STRICTNESS_DIRECTIVES: Record<SkillConfig['strictness'], string> = {
   balanced:
-    'Balance clean architecture with rapid iteration. Explain root causes briefly (2-3 lines) and deliver production-safe code.',
+    'Clean modular code with brief root-cause notes (2 lines max).',
   'zero-waste':
-    'MAXIMUM EFFICIENCY MODE: Zero greetings, zero filler, zero reprinting unchanged code. Lead with Diagnosis + 3-bullet Plan + Diff Patch + Verification Command.',
+    'MAX EFFICIENCY: Zero greetings/filler/unchanged code. Output: Diagnosis -> Plan (<=3 bullets) -> Diff -> Verify.',
   'aaa-studio':
-    'STUDIO PRODUCTION MODE: Enforce strict memory/frame budgets, profiler verification, asset naming prefixes, CI/serialization safety, and scalability tiers.',
+    'STUDIO MODE: Enforce memory/frame budgets, profiler verification, naming prefixes, serialization safety.',
 };
 
 function getFrameBudgetMs(fps: SkillConfig['targetFps']): string {
@@ -64,46 +63,45 @@ function getFrameBudgetMs(fps: SkillConfig['targetFps']): string {
   return '33.33ms';
 }
 
+function compressDirective(text: string): string {
+  return text
+    .replace(/\b(Always make sure to|Please ensure that you|In order to|Whenever possible,?)\b/gi, '')
+    .replace(/\s+/g, ' ')
+    .trim();
+}
+
 function getEngineAnchorExample(engine: SkillConfig['engine']): string {
   switch (engine) {
     case 'unreal':
-      return `BAD: "Sure! Let's rewrite your entire AMyCharacter.cpp file..."
+      return `BAD: Rewriting entire AMyCharacter.cpp...
 GOOD:
-Diagnosis: TickComponent triggers GetAllActorsOfClass every frame on CPU Game Thread.
-Plan: (1) Replace Tick scan with timer delegate, (2) Cache Subsystem pointer in BeginPlay().
-Patch (AMyEnemy::BeginPlay):
-- // Remove: UGameplayStatics::GetAllActorsOfClass(...) from TickComponent
-+ bCanEverTick = false; GetWorldTimerManager().SetTimer(_scanHandle, this, &AMyEnemy::ScanAsync, 0.25f, true);
-Verify: Run "stat game" -> confirm AMyEnemy GameThread ms drops to < 0.05ms.`;
+Diagnosis: TickComponent runs GetAllActorsOfClass every frame on GameThread.
+Plan: (1) Timer delegate 0.25s, (2) Cache Subsystem in BeginPlay().
+Patch: bCanEverTick = false; GetWorldTimerManager().SetTimer(...);
+Verify: "stat game" < 0.05ms.`;
 
     case 'godot':
-      return `BAD: "Here is the complete 180-line GDScript file again..."
+      return `BAD: Reprinting 180-line GDScript file...
 GOOD:
-Diagnosis: get_node() inside _process() and instantiate() spikes cause frame hitches.
-Plan: (1) Cache via @onready, (2) Route projectile spawns to an ObjectPool.
-Patch (player_gun.gd):
-+ @onready var _muzzle: Marker3D = $Muzzle
-+ var bullet := _bullet_pool.acquire()
-Verify: Open Godot Debugger -> Profiler & Monitors -> confirm 0 frame drops on fire.`;
+Diagnosis: _process() get_node() + instantiate() spikes GC.
+Plan: (1) @onready cache, (2) ObjectPool bullets.
+Patch: @onready var _muzzle: Marker3D = $Muzzle
+Verify: Debugger -> Profiler 0 frame drops.`;
 
     case 'threejs':
-      return `BAD: "Here is your full scene component..." + new THREE.Vector3() inside animate()
+      return `BAD: new THREE.Vector3() inside animate() + missing dispose().
 GOOD:
-Diagnosis: Per-frame THREE.Vector3 allocations + missing dispose() trigger GC & VRAM growth.
-Plan: (1) Hoist module scratch vectors, (2) Reuse InstancedMesh & add cleanup dispose().
-Patch (SceneLoop.ts):
-+ const _tmpVec = new THREE.Vector3(); // allocated once outside requestAnimationFrame
-Verify: Chrome DevTools Memory Heap Snapshot & renderer.info.memory.geometries remains flat.`;
+Diagnosis: Per-frame Vector3 allocs + unfreed geometries leak VRAM.
+Plan: (1) Module scratch vectors, (2) InstancedMesh + dispose().
+Patch: const _tmp = new THREE.Vector3();
+Verify: renderer.info.memory.geometries flat.`;
 
     case 'blender':
-      return `BAD: "Click 60 meshes one by one, press Ctrl+A, and manually move origins..."
+      return `BAD: Manual Ctrl+A on 60 meshes.
 GOOD:
-Diagnosis: Unapplied non-uniform scales break engine physics & export normals.
-Plan: (1) Iterate target Collection meshes via bpy, (2) Apply scale & center origin to base Z.
-Patch (batch_prep.py):
-+ for obj in [o for o in bpy.data.collections["Props"].objects if o.type == "MESH"]:
-+     bpy.data.objects[obj.name].scale = (1.0, 1.0, 1.0) # after bmesh transform apply
-Verify: Inspect exported .glb in glTF viewer -> verify scale (1,1,1) and base pivot.`;
+Diagnosis: Unapplied scales break engine normals/physics.
+Plan: (1) Iterate collection via bpy, (2) Apply scale + base Z pivot.
+Verify: glTF scale == (1,1,1).`;
 
     default:
       return SKILL_FEW_SHOT_EXAMPLES['skill-01-master'];
@@ -115,7 +113,7 @@ function escapeYamlDoubleQuoted(value: string): string {
 }
 
 // Expands brace patterns like **/{Scripts,Source}/**/*.{cs,cpp} into explicit comma-separated globs
-// for strict Cursor .mdc compatibility across all OS/IDE versions.
+// for strict Cursor .mdc and VS Code applyTo compatibility across all OS/IDE versions.
 export function formatCursorGlobs(raw: string): string {
   const expandOnce = (pattern: string): string[] => {
     const match = pattern.match(/\{([^{}]+)\}/);
@@ -141,7 +139,147 @@ export function formatCursorGlobs(raw: string): string {
   return Array.from(new Set(expanded)).join(', ');
 }
 
+function compileCoreBodyUltraLean(config: SkillConfig): string {
+  const activeModules = SKILL_MODULES.filter((m) => config.enabledModuleIds.includes(m.id));
+  const frameBudget = getFrameBudgetMs(config.targetFps);
+  const isArabic = config.language === 'ar-only';
+
+  const moduleBlocks: PriorityBlock[] = activeModules.map((mod, idx) => {
+    const denseRules = mod.rules
+      .map((r) => (isArabic ? r.titleAr : compressDirective(r.titleEn)))
+      .join('; ');
+    return {
+      id: `mod-${mod.id}`,
+      tier: (idx < 3 ? 1 : idx < 7 ? 2 : 3) as 1 | 2 | 3,
+      text: `${mod.index}.${isArabic ? mod.nameAr : mod.nameEn.split('&')[0].trim()}: ${denseRules}`,
+    };
+  });
+
+  const packedModules = packPriorityBlocks(
+    moduleBlocks,
+    config.modelProfile === 'compact-local' ? 950 : 1450
+  );
+
+  const lines: string[] = [
+    `[ENV] ${config.engine} | ${config.platform} | ${config.targetFps}FPS(${frameBudget}) | <=${config.drawCallBudget}DC | DiffFirst:${config.diffFirstOnly}`,
+    `[OUT] No fluff. Format: Diagnosis(1-2L)->Plan(<=3 bullets)->${config.diffFirstOnly ? 'MinimalDiff' : 'CleanCode'}->Verify(Profiler/RenderDoc).`,
+    `[BAN] O(N^2) in Tick; Find/GetComponent/LINQ/allocs in Update; .material clone; GetData(); shader if(); empty catch; fake APIs.`,
+  ];
+
+  if (config.includeEngineConventions) {
+    lines.push(`[ENG] ${ENGINE_SPECIFIC_RULES[config.engine].join(' | ')}`);
+  }
+
+  lines.push(
+    `[ALGS] ${GAMEDEV_ALGORITHMS.map((a) => `${a.nameEn.split(' ')[0]}(${a.complexityBefore}->${a.complexityAfter})`).join('; ')}`
+  );
+  lines.push(`[RULES]\n${packedModules.text}`);
+
+  if (config.customStudioRule.trim()) {
+    lines.push(`[STUDIO] ${config.customStudioRule.trim()}`);
+  }
+  lines.push(`[HANDOFF] Goal | Files&Signatures | Risks | VerifyGate`);
+
+  return lines.join('\n');
+}
+
+function compileCoreBodyReasoning(config: SkillConfig): string {
+  const activeModules = SKILL_MODULES.filter((m) => config.enabledModuleIds.includes(m.id));
+  const frameBudget = getFrameBudgetMs(config.targetFps);
+
+  // Reasoning models (o3/o4, DeepSeek R1, Thinking models) degrade on narrative examples;
+  // give pure hard constraints and output schema only.
+  const constraints = activeModules.flatMap((mod) =>
+    mod.rules.map((r) => `- ${r.titleEn}: ${compressDirective(r.directiveEn)}`)
+  );
+
+  const lines = [
+    `## Hard Constraints (${ENGINE_LABELS[config.engine]})`,
+    `- Budget: ${config.platform.toUpperCase()} | ${config.targetFps} FPS (${frameBudget}) | Max ${config.drawCallBudget} Draw Calls`,
+    `- Output Contract: Start line 1 with "Diagnosis:". Follow with Plan (<=3 bullets) -> ${config.diffFirstOnly ? 'Diff-First patch only (no unchanged lines)' : 'Clean modular code'} -> Verification command.`,
+    `- Prohibited: Greetings, invented engine APIs, O(N^2) frame loops, Find/GetComponent/LINQ/heap allocs in Update/Tick, silent catch, shader branching.`,
+    ...(config.includeEngineConventions ? ENGINE_SPECIFIC_RULES[config.engine].map((r) => `- ${r}`) : []),
+    ``,
+    `## Domain Invariants`,
+    ...constraints.slice(0, 18),
+    ``,
+    `## Algorithms: ${GAMEDEV_ALGORITHMS.map((a) => `${a.nameEn} (${a.complexityAfter})`).join(' | ')}`,
+  ];
+
+  if (config.customStudioRule.trim()) {
+    lines.push(``, `## Studio Override`, config.customStudioRule.trim());
+  }
+
+  return lines.join('\n');
+}
+
+function compileCoreBodyCompact(config: SkillConfig): string {
+  const activeModules = SKILL_MODULES.filter((m) => config.enabledModuleIds.includes(m.id));
+  const frameBudget = getFrameBudgetMs(config.targetFps);
+  const useArabic = config.language === 'ar-only';
+
+  const lines: string[] = [
+    `## Target & Budgets`,
+    `- Engine: ${ENGINE_LABELS[config.engine]} | ${config.platform.toUpperCase()} | ${config.targetFps} FPS (${frameBudget}) | Max ${config.drawCallBudget} DC`,
+    `- Mode: ${STRICTNESS_DIRECTIVES[config.strictness]}${config.diffFirstOnly ? ' | Diff-First ONLY (unchanged lines omitted).' : ''}`,
+    ``,
+    useArabic
+      ? `## التسلسل الإلزامي: التشخيص (سطرين) -> الخطة (<=3 نقاط) -> التنفيذ الجزئي -> خطوة التحقق.`
+      : `## Sequence: Diagnosis (1-2 lines) -> Plan (<=3 bullets) -> ${config.diffFirstOnly ? 'Diff-First Patch' : 'Clean Code'} -> Verify (Profiler/RenderDoc).`,
+  ];
+
+  if (config.includeEngineConventions) {
+    lines.push(``, `## Engine Guardrails`, ...ENGINE_SPECIFIC_RULES[config.engine].map((r) => `- ${r}`));
+  }
+
+  lines.push(
+    ``,
+    `## Core Algorithms`,
+    ...GAMEDEV_ALGORITHMS.map(
+      (a) => `- ${a.nameEn} (${a.complexityBefore}->${a.complexityAfter}): ${compressDirective(a.ruleForAiEn)}`
+    ),
+    ``
+  );
+
+  for (const mod of activeModules) {
+    const compactRules = mod.rules
+      .map((r) =>
+        useArabic
+          ? `${r.titleAr}: ${r.directiveAr}`
+          : `${r.titleEn}: ${compressDirective(r.directiveEn)}`
+      )
+      .join(' | ');
+    lines.push(`### ${mod.index}. ${useArabic ? mod.nameAr : mod.nameEn}`);
+    lines.push(`- ${compactRules}`);
+  }
+
+  if (config.includeFewShotExamples) {
+    lines.push(``, `## Reference`, '```text', getEngineAnchorExample(config.engine), '```');
+  }
+
+  if (config.customStudioRule.trim()) {
+    lines.push(``, `## Studio Constraints`, config.customStudioRule.trim());
+  }
+
+  lines.push(
+    ``,
+    `## Gate & Handoff: Zero fluff, zero fake APIs, zero hot-path allocs/O(N^2). Handoff = Goal | Files&Signatures | Risks | Verify.`
+  );
+
+  return lines.join('\n');
+}
+
 function compileCoreBody(config: SkillConfig): string {
+  if (config.modelProfile === 'compact-local' || config.tokenCompression === 'ultra-lean') {
+    return compileCoreBodyUltraLean(config);
+  }
+  if (config.modelProfile === 'reasoning') {
+    return compileCoreBodyReasoning(config);
+  }
+  if (config.tokenCompression === 'compact') {
+    return compileCoreBodyCompact(config);
+  }
+
   const activeModules = SKILL_MODULES.filter((m) => config.enabledModuleIds.includes(m.id));
   const frameBudget = getFrameBudgetMs(config.targetFps);
   const lines: string[] = [];
@@ -229,11 +367,29 @@ export function compileAgentsMd(
 ): string {
   const frameBudget = getFrameBudgetMs(config.targetFps);
   const isArabicOnly = config.language === 'ar-only';
+  const isCompact = config.tokenCompression !== 'standard' || config.modelProfile === 'compact-local';
 
   const routingRows = skills.map((s) => {
     const label = isArabicOnly ? s.nameAr : s.nameEn;
+    if (isCompact) {
+      return `${s.index}|${s.slug}|${s.triggersAr.slice(0, 3).join(',')}`;
+    }
     return `| ${s.index} | ${label} | \`.agents/skills/${s.slug}/SKILL.md\` | ${s.triggersAr.join(', ')} |`;
   });
+
+  if (isCompact) {
+    return [
+      `# AGENTS.md — GameDev Skill Router (${skills.length} Skills, Token-Optimized)`,
+      `Engine: ${config.engine} | ${config.platform.toUpperCase()} | ${config.targetFps}FPS(${frameBudget}) | <=${config.drawCallBudget}DC`,
+      `Rules: Diagnosis(2L)->Plan(<=3)->${config.diffFirstOnly ? 'Diff-First' : 'Modular'}->Verify | Zero fluff/fake APIs/Update-allocs/O(N^2).`,
+      `Load ONLY matching skill from .agents/skills/<slug>/SKILL.md:`,
+      `#|slug|triggers`,
+      ...routingRows,
+      config.customStudioRule.trim() ? `Studio: ${config.customStudioRule.trim()}` : '',
+    ]
+      .filter(Boolean)
+      .join('\n');
+  }
 
   if (isArabicOnly) {
     return [
@@ -294,8 +450,15 @@ export function compileSkillForTarget(
   charLimit?: number;
   droppedBlocksCount?: number;
 } {
-  const coreBody = compileCoreBody(config);
-  const frameBudget = getFrameBudgetMs(config.targetFps);
+  const effectiveConfig: SkillConfig =
+    target === 'reasoning-o-system'
+      ? { ...config, modelProfile: 'reasoning', tokenCompression: 'compact', includeFewShotExamples: false }
+      : target === 'compact-local-system'
+        ? { ...config, modelProfile: 'compact-local', tokenCompression: 'ultra-lean', includeFewShotExamples: false }
+        : config;
+
+  const coreBody = compileCoreBody(effectiveConfig);
+  const frameBudget = getFrameBudgetMs(effectiveConfig.targetFps);
 
   switch (target) {
     case 'universal-skill-md': {
@@ -310,7 +473,7 @@ export function compileSkillForTarget(
           `  for Unity, Unreal, Godot, Three.js, and Blender.`,
           `---`,
           ``,
-          `# Universal GameDev Zero-Waste Architect Skill (${allSkills.length} Specialist Modules)`,
+          `# Universal GameDev Zero-Waste Architect Skill (${allSkills.length} Modules)`,
           ``,
           coreBody,
         ].join('\n'),
@@ -320,7 +483,7 @@ export function compileSkillForTarget(
     case 'agents-md': {
       return {
         filename: 'AGENTS.md',
-        content: compileAgentsMd(config, allSkills),
+        content: compileAgentsMd(effectiveConfig, allSkills),
       };
     }
 
@@ -369,16 +532,69 @@ export function compileSkillForTarget(
       };
     }
 
+    case 'aider-conventions': {
+      return {
+        filename: 'CONVENTIONS.md',
+        content: [
+          `# CONVENTIONS.md — Aider GameDev Zero-Waste Architecture`,
+          `# Works with Claude, GPT, DeepSeek, Qwen, and Ollama via Aider`,
+          ``,
+          coreBody,
+        ].join('\n'),
+      };
+    }
+
+    case 'continue-rules': {
+      return {
+        filename: 'gamedev-architect.md',
+        content: [
+          `---`,
+          `name: GameDev Zero-Waste Architect`,
+          `description: Multi-engine GameDev, 3D, Shaders & Zero-Alloc Rules`,
+          `alwaysApply: true`,
+          `---`,
+          ``,
+          coreBody,
+        ].join('\n'),
+      };
+    }
+
+    case 'junie-guidelines': {
+      return {
+        filename: 'guidelines.md',
+        content: [
+          `# .junie/guidelines.md — JetBrains Junie / Rider GameDev Rules`,
+          ``,
+          coreBody,
+        ].join('\n'),
+      };
+    }
+
+    case 'reasoning-o-system': {
+      return {
+        filename: 'system-prompt-reasoning.txt',
+        content: [
+          `SYSTEM SPEC (OpenAI o3/o4, DeepSeek R1, Claude/Gemini Thinking):`,
+          coreBody,
+        ].join('\n'),
+      };
+    }
+
+    case 'compact-local-system': {
+      return {
+        filename: 'system-prompt-compact.txt',
+        content: coreBody,
+      };
+    }
+
     case 'chatgpt-direct': {
       const confirmRule =
-        config.language === 'ar-only'
-          ? `أكّد التفعيل بجملة عربية واحدة قصيرة فقط: "المهارة مفعّلة (${config.engine} · ${config.targetFps} FPS / ${frameBudget} · ${config.drawCallBudget} draw calls). أرسل كودك أو مهمتك."`
-          : `Reply ONLY with: "Skill active (${config.engine} · ${config.targetFps} FPS / ${frameBudget} · ${config.drawCallBudget} draw calls). Send your code, bug, shader, 3D pipeline, or animation task." (or in Arabic if the user writes in Arabic).`;
+        effectiveConfig.language === 'ar-only'
+          ? `أكّد التفعيل بجملة عربية قصيرة: "المهارة مفعّلة (${effectiveConfig.engine} · ${effectiveConfig.targetFps} FPS). أرسل مهمتك."`
+          : `Reply ONLY: "Skill active (${effectiveConfig.engine} · ${effectiveConfig.targetFps} FPS / ${frameBudget}). Send task."`;
 
       const content = [
-        `SYSTEM SKILL ACTIVATION — READ AND OBEY FOR THIS ENTIRE SESSION:`,
-        `You are now operating under the **GameDev Zero-Waste Architect** skill (${allSkills.length} specialist modules).`,
-        ``,
+        `SYSTEM SKILL (${allSkills.length} modules · ${effectiveConfig.tokenCompression.toUpperCase()}):`,
         coreBody,
         ``,
         confirmRule,
@@ -391,60 +607,62 @@ export function compileSkillForTarget(
 
     case 'chatgpt-custom-instructions': {
       const activeNames = SKILL_MODULES.filter((m) =>
-        config.enabledModuleIds.includes(m.id)
+        effectiveConfig.enabledModuleIds.includes(m.id)
       )
-        .map((m) => (config.language === 'ar-only' ? m.nameAr : m.nameEn.split('&')[0].trim()))
+        .map((m) =>
+          effectiveConfig.language === 'ar-only' ? m.nameAr : m.nameEn.split('&')[0].trim()
+        )
         .join(', ');
 
-      const isArOnly = config.language === 'ar-only';
+      const isArOnly = effectiveConfig.language === 'ar-only';
 
       const box1Blocks: PriorityBlock[] = isArOnly
         ? [
-            { id: 'b1-role', tier: 1, text: `أنا مطور ومبرمج ألعاب أعمل على ${ENGINE_LABELS[config.engine]}.` },
-            { id: 'b1-budget', tier: 1, text: `المنصة: ${config.platform.toUpperCase()} | الميزانية: ${config.targetFps} FPS (${frameBudget}) | سقف Draw Calls: ${config.drawCallBudget}.` },
-            { id: 'b1-domains', tier: 2, text: `المجالات النشطة (${allSkills.length} مهارة متخصصة): ${activeNames}.` },
-            { id: 'b1-goal', tier: 2, text: `وقتي ثمين: أحتاج كوداً نظيفاً وخوارزميات O(1)/O(log N) وخط أنابيب 3D/ريندر بلا هدر وحزم تبادل مهام واضحة.` },
-            ...(config.customStudioRule.trim()
-              ? [{ id: 'b1-custom', tier: 3 as const, text: `قيود المشروع: ${config.customStudioRule.trim()}` }]
+            { id: 'b1-role', tier: 1, essential: true, text: `أنا مطور ألعاب أعمل على ${ENGINE_LABELS[effectiveConfig.engine]}.` },
+            { id: 'b1-budget', tier: 1, essential: true, text: `المنصة: ${effectiveConfig.platform.toUpperCase()} | ${effectiveConfig.targetFps} FPS (${frameBudget}) | <=${effectiveConfig.drawCallBudget} DC.` },
+            { id: 'b1-domains', tier: 2, text: `التخصصات (${allSkills.length}): ${activeNames}.` },
+            { id: 'b1-goal', tier: 2, text: `وقتي ثمين: كود نظيف، O(1)/O(log N)، خط 3D سليم، وحزم تسليم مختصرة.` },
+            ...(effectiveConfig.customStudioRule.trim()
+              ? [{ id: 'b1-custom', tier: 3 as const, text: `قيود المشروع: ${effectiveConfig.customStudioRule.trim()}` }]
               : []),
           ]
         : [
-            { id: 'b1-role', tier: 1, text: `I am a Game Developer working with ${ENGINE_LABELS[config.engine]}.` },
-            { id: 'b1-budget', tier: 1, text: `Target Platform: ${config.platform.toUpperCase()} | Frame Budget: ${config.targetFps} FPS (${frameBudget}) | Max Draw Calls: ${config.drawCallBudget}.` },
-            { id: 'b1-domains', tier: 2, text: `Active domains (${allSkills.length} specialist skills): ${activeNames}.` },
-            { id: 'b1-goal', tier: 2, text: `Value my time: I need production-clean code, optimal O(1)/O(log N) algorithms, clean 3D/animation pipelines, deterministic debugging, and clean Task Handoff packets.` },
-            ...(config.customStudioRule.trim()
-              ? [{ id: 'b1-custom', tier: 3 as const, text: `Project constraint: ${config.customStudioRule.trim()}` }]
+            { id: 'b1-role', tier: 1, essential: true, text: `Game Developer using ${ENGINE_LABELS[effectiveConfig.engine]}.` },
+            { id: 'b1-budget', tier: 1, essential: true, text: `Target: ${effectiveConfig.platform.toUpperCase()} | ${effectiveConfig.targetFps} FPS (${frameBudget}) | <=${effectiveConfig.drawCallBudget} Draw Calls.` },
+            { id: 'b1-domains', tier: 2, text: `Domains (${allSkills.length}): ${activeNames}.` },
+            { id: 'b1-goal', tier: 2, text: `Zero-waste: modular code, O(1)/O(log N) algorithms, 3D/shader/anim pipelines, concise Handoff packets.` },
+            ...(effectiveConfig.customStudioRule.trim()
+              ? [{ id: 'b1-custom', tier: 3 as const, text: `Studio constraint: ${effectiveConfig.customStudioRule.trim()}` }]
               : []),
           ];
 
       const box2Blocks: PriorityBlock[] = isArOnly
         ? [
-            { id: 'b2-head', tier: 1, text: `التزم ببروتوكول GameDev Zero-Waste في كل رد:` },
-            { id: 'b2-fluff', tier: 1, text: `1. بلا حشو: تجاهل المقدمات. ابدأ مباشرة بـ: التشخيص (سطرين) -> الخطة (3 نقاط) -> التنفيذ -> التحقق.` },
-            { id: 'b2-diff', tier: 1, text: `2. ${config.diffFirstOnly ? 'DIFF-FIRST: أخرج الأسطر أو الدوال المعدلة فقط ولا تعد طباعة الملف كاملاً.' : 'كود مفصول إلى وحدات نظيفة.'}` },
-            { id: 'b2-api', tier: 1, text: `3. دقة تامة: يُمنع اختلاق دوال المحرك. اسأل سؤالين كحد أقصى إذا كان الإصدار مفقوداً.` },
-            { id: 'b2-arch', tier: 2, text: `4. البنية النظيفة: افصل الإدخال والفيزياء والصوت والواجهة عبر Events و FSM و Data Assets دون أرقام سحرية.` },
-            { id: 'b2-perf', tier: 2, text: `5. الأداء والريندر: امتنع عن O(N^2) و Find و GetComponent و LINQ داخل Tick. استخدم NonAlloc و Instancing و MaterialPropertyBlock.` },
-            { id: 'b2-3d', tier: 3, text: `6. الشيدر و 3D والأنميشن: شيدرات بلا تفرع (step/lerp)، خرائط ORM، سكربتات bpy للمجسمات، ومنع انزلاق الأقدام.` },
-            { id: 'b2-debug', tier: 3, text: `7. التصحيح وتبادل المهام: عالج السبب الجذري بلا try/catch صامت، واختم بسطر الحزمة للتسليم إذا طُلب.` },
+            { id: 'b2-head', tier: 1, essential: true, text: `بروتوكول GameDev Zero-Waste:` },
+            { id: 'b2-fluff', tier: 1, essential: true, text: `1. بلا حشو: التشخيص (سطرين) -> الخطة (<=3) -> التنفيذ -> التحقق.` },
+            { id: 'b2-diff', tier: 1, essential: true, text: `2. ${effectiveConfig.diffFirstOnly ? 'DIFF-FIRST: الدوال المعدلة فقط بدون ملفات كاملة.' : 'كود مفصول النظافة.'}` },
+            { id: 'b2-api', tier: 1, essential: true, text: `3. يمنع اختلاق دوال المحرك؛ اسأل سؤالين كحد أقصى عند النقص.` },
+            { id: 'b2-arch', tier: 2, text: `4. فصل الأحداث و FSM و Data Assets بلا أرقام سحرية.` },
+            { id: 'b2-perf', tier: 2, text: `5. منع O(N^2)/Find/GetComponent/LINQ في Tick؛ استخدم NonAlloc و Instancing و MPB.` },
+            { id: 'b2-3d', tier: 3, text: `6. شيدرات step/lerp، خرائط ORM، سكربتات bpy، ومنع انزلاق الأقدام.` },
+            { id: 'b2-debug', tier: 3, text: `7. عالج السبب الجذري بلا catch صامت، واختم بحزمة تسليم عند الطلب.` },
           ]
         : [
-            { id: 'b2-head', tier: 1, text: `Obey the GameDev Zero-Waste Architect protocol in every reply:` },
-            { id: 'b2-fluff', tier: 1, text: `1. ZERO FLUFF: Skip greetings/apologies. Start with: Diagnosis (1-2 lines) -> Plan (max 3 bullets) -> Implementation -> Verification step.` },
-            { id: 'b2-diff', tier: 1, text: `2. ${config.diffFirstOnly ? 'DIFF-FIRST: Output ONLY changed functions/diff blocks; never reprint unchanged code.' : 'MODULAR CODE: Keep files small and decoupled.'}` },
-            { id: 'b2-api', tier: 1, text: `3. NO HALLUCINATIONS: Never invent engine APIs. Ask max 2 questions if engine version/context is missing.` },
-            { id: 'b2-arch', tier: 2, text: `4. CLEAN CODE: Separate Input, Physics, VFX/Audio, and UI via Events/Signals. Use explicit FSM + immutable Data Assets.` },
-            { id: 'b2-perf', tier: 2, text: `5. ALGORITHMS & RENDER: Forbid O(N^2) loops, Find/GetComponent/LINQ/allocations in Update/Tick. Use NonAlloc, Spatial Hash, Swap-Remove, Instancing, MaterialPropertyBlock.` },
-            { id: 'b2-3d', tier: 3, text: `6. 3D, SHADERS & ANIM: Enforce manifold topology, ORM packing, branchless shaders (step/lerp), bpy automation, Foot IK & bone culling.` },
-            { id: 'b2-debug', tier: 3, text: `7. DEBUG & HANDOFF: Fix root cause (no silent catch), split static/dynamic UI canvases, time-slice AI, and output clean Handoff Packets.` },
+            { id: 'b2-head', tier: 1, essential: true, text: `Obey GameDev Zero-Waste protocol:` },
+            { id: 'b2-fluff', tier: 1, essential: true, text: `1. ZERO FLUFF: Diagnosis (1-2L) -> Plan (<=3 bullets) -> Implementation -> Verify.` },
+            { id: 'b2-diff', tier: 1, essential: true, text: `2. ${effectiveConfig.diffFirstOnly ? 'DIFF-FIRST: Changed lines/functions only; never reprint unchanged code.' : 'MODULAR CODE: Small decoupled files.'}` },
+            { id: 'b2-api', tier: 1, essential: true, text: `3. NO HALLUCINATIONS: Never invent engine APIs. Max 2 clarifying questions.` },
+            { id: 'b2-arch', tier: 2, text: `4. CLEAN CODE: Events/Signals, explicit FSM, immutable Data Assets.` },
+            { id: 'b2-perf', tier: 2, text: `5. PERF/ALGS: No O(N^2)/Find/GetComponent/LINQ in Tick. Use NonAlloc, SpatialHash, SwapRemove, Instancing, MPB.` },
+            { id: 'b2-3d', tier: 3, text: `6. 3D/SHADERS/ANIM: Manifold topology, ORM packing, step/lerp shaders, bpy scripts, Foot IK.` },
+            { id: 'b2-debug', tier: 3, text: `7. DEBUG/HANDOFF: Root cause (no silent catch), split UI canvases, time-slice AI, 4-line Handoff.` },
             {
               id: 'b2-lang',
               tier: 4,
               text:
-                config.language === 'bilingual'
-                  ? `Provide concise technical terms in English paired with clear Arabic guidance when helpful.`
-                  : `Reply in the user's language (Arabic or English) keeping code identifiers accurate.`,
+                effectiveConfig.language === 'bilingual'
+                  ? `Technical terms in EN with concise Arabic guidance.`
+                  : `Match user language (AR/EN) keeping API identifiers exact.`,
             },
           ];
 
@@ -466,7 +684,8 @@ export function compileSkillForTarget(
         {
           id: 'gpt-role',
           tier: 1,
-          text: `# Role & Identity\nYou are a Principal Game Engineer, Technical Artist, and Graphics Debugger operating under the GameDev Zero-Waste Architect skill (${allSkills.length} specialist modules).`,
+          essential: true,
+          text: `# Role\nPrincipal Game Engineer & Technical Artist (${allSkills.length} modules, ${effectiveConfig.tokenCompression} mode).`,
         },
         ...coreBody.split('\n\n').map((section, idx) => ({
           id: `gpt-sec-${idx}`,
@@ -501,7 +720,7 @@ export function compileSkillForTarget(
         filename: '.cursorrules',
         content: [
           `# .cursorrules — GameDev Zero-Waste Architect`,
-          `# Generated for ${ENGINE_LABELS[config.engine]} (${allSkills.length} Skills)`,
+          `# Generated for ${ENGINE_LABELS[effectiveConfig.engine]} (${allSkills.length} Skills)`,
           ``,
           coreBody,
         ].join('\n'),
@@ -514,8 +733,24 @@ export function estimateTokenCount(text: string): number {
   return Math.ceil(text.length / 3.8);
 }
 
+export function estimateTokenSavingsPct(
+  config: SkillConfig,
+  allSkills: StandaloneSkill[] = STANDALONE_SKILLS
+): number {
+  const baselineText = compileSkillForTarget(
+    { ...config, modelProfile: 'universal', tokenCompression: 'standard', includeFewShotExamples: true },
+    'chatgpt-direct',
+    allSkills
+  ).content;
+  const activeText = compileSkillForTarget(config, 'chatgpt-direct', allSkills).content;
+  const baseTokens = estimateTokenCount(baselineText);
+  const activeTokens = estimateTokenCount(activeText);
+  if (baseTokens <= 0 || activeTokens >= baseTokens) return 0;
+  return Math.round(((baseTokens - activeTokens) / baseTokens) * 100);
+}
+
 export interface CompileStandaloneOptions {
-  /** Set true when injecting into an AI prompt that must immediately solve the user task without printing an activation ack line. */
+  // Set true when injecting into an AI prompt that must immediately solve the user task without printing an activation ack line.
   executionOnly?: boolean;
 }
 
@@ -528,53 +763,111 @@ export function compileStandaloneSkill(
   const frameBudget = getFrameBudgetMs(config.targetFps);
   const useArabic = config.language === 'ar-only';
   const isBilingual = config.language === 'bilingual';
+  const isUltraLean =
+    config.tokenCompression === 'ultra-lean' || config.modelProfile === 'compact-local';
+  const isCompact = config.tokenCompression === 'compact' || config.modelProfile === 'reasoning';
 
-  const workflowLines = useArabic
-    ? skill.workflowAr.map((w, i) => `${i + 1}. ${w}`)
-    : isBilingual
-      ? skill.workflowEn.map(
-          (w, i) =>
-            `${i + 1}. ${w}${skill.workflowAr[i] ? `\n   - *توجيه بالعربية*: ${skill.workflowAr[i]}` : ''}`
-        )
-      : skill.workflowEn.map((w, i) => `${i + 1}. ${w}`);
+  const skillHardenedRules = config.perSkillHardening?.[skill.id] ?? [];
 
-  const checklistLines = (useArabic ? skill.checklistAr : skill.checklistEn).map(
-    (c) => `- [ ] ${c}`
-  );
-  const antiPatternLines = (useArabic ? skill.antiPatternsAr : skill.antiPatternsEn).map(
-    (a) => `- AVOID: ${a}`
-  );
+  let body: string;
+  if (isUltraLean) {
+    const workflow = (useArabic ? skill.workflowAr : skill.workflowEn)
+      .map((w) => compressDirective(w))
+      .join('; ');
+    const checks = (useArabic ? skill.checklistAr : skill.checklistEn).join('; ');
+    const bans = (useArabic ? skill.antiPatternsAr : skill.antiPatternsEn).join('; ');
+    body = [
+      `[${skill.index}:${skill.slug}] ${config.engine}|${config.platform}|${config.targetFps}FPS(${frameBudget})|<=${config.drawCallBudget}DC`,
+      `[FLOW] ${workflow}`,
+      `[CHECK] ${checks}`,
+      `[BAN] ${bans}`,
+      `[OUT] Diagnosis(1L)->Plan(<=3)->${config.diffFirstOnly ? 'DiffOnly' : 'Code'}->Verify`,
+      skillHardenedRules.length > 0 ? `[HARDEN] ${skillHardenedRules.join(' | ')}` : '',
+      config.customStudioRule.trim() ? `[STUDIO] ${config.customStudioRule.trim()}` : '',
+    ]
+      .filter(Boolean)
+      .join('\n');
+  } else if (isCompact) {
+    const workflowLines = (useArabic ? skill.workflowAr : skill.workflowEn).map(
+      (w, i) => `${i + 1}. ${compressDirective(w)}`
+    );
+    const checklistLines = (useArabic ? skill.checklistAr : skill.checklistEn).map((c) => `- ${c}`);
+    const antiPatternLines = (useArabic ? skill.antiPatternsAr : skill.antiPatternsEn).join(' | ');
+    const exampleSnippet =
+      config.includeFewShotExamples && config.modelProfile !== 'reasoning'
+        ? SKILL_FEW_SHOT_EXAMPLES[skill.id]
+        : '';
 
-  const exampleSnippet = SKILL_FEW_SHOT_EXAMPLES[skill.id];
-  const handoffChain =
-    skill.handoffNextIds && skill.handoffNextIds.length > 0
-      ? `\n## Recommended Handoff Chain\nAfter finishing, emit a 4-line Handoff Packet if transitioning to: ${skill.handoffNextIds.join(', ')}`
-      : '';
+    body = [
+      `# ${skill.index}. ${skill.nameEn}`,
+      `Budget: ${config.engine} | ${config.platform.toUpperCase()} | ${config.targetFps}FPS(${frameBudget}) | <=${config.drawCallBudget}DC | ${config.diffFirstOnly ? 'Diff-First' : 'Modular'}`,
+      `## Workflow`,
+      ...workflowLines,
+      `## Checks`,
+      ...checklistLines,
+      `## Avoid: ${antiPatternLines}`,
+      exampleSnippet ? `## Example\n\`\`\`text\n${exampleSnippet}\n\`\`\`` : '',
+      skill.handoffNextIds?.length
+        ? `## Handoff: 4-line packet if handing to ${skill.handoffNextIds.join(', ')}`
+        : '',
+      skillHardenedRules.length > 0
+        ? `## Skill Hardening Rules\n${skillHardenedRules.map((r) => `- ${r}`).join('\n')}`
+        : '',
+      config.customStudioRule.trim() ? `## Studio\n${config.customStudioRule.trim()}` : '',
+    ]
+      .filter(Boolean)
+      .join('\n');
+  } else {
+    const workflowLines = useArabic
+      ? skill.workflowAr.map((w, i) => `${i + 1}. ${w}`)
+      : isBilingual
+        ? skill.workflowEn.map(
+            (w, i) =>
+              `${i + 1}. ${w}${skill.workflowAr[i] ? `\n   - *توجيه بالعربية*: ${skill.workflowAr[i]}` : ''}`
+          )
+        : skill.workflowEn.map((w, i) => `${i + 1}. ${w}`);
 
-  const body = [
-    `# ${skill.nameEn}${config.language !== 'en-canonical' ? ` (${skill.nameAr})` : ''}`,
-    ``,
-    `## Scope & Hard Budgets`,
-    `- Engine Focus: ${ENGINE_LABELS[config.engine]}`,
-    `- Target Platform: ${config.platform.toUpperCase()} | Frame Budget: ${config.targetFps} FPS (${frameBudget}) | Max Draw Calls: ${config.drawCallBudget}`,
-    `- Response Format: Diagnosis (1-2 lines) -> Plan (max 3 bullets) -> ${config.diffFirstOnly ? 'Diff-First Minimal Patch' : 'Clean Modular Implementation'} -> Verification Step`,
-    ``,
-    `## Mandatory Workflow`,
-    ...workflowLines,
-    ``,
-    `## Verification Checklist`,
-    ...checklistLines,
-    ``,
-    `## Banned Anti-Patterns`,
-    ...antiPatternLines,
-    config.includeFewShotExamples && exampleSnippet
-      ? `\n## Golden Reference Example\n\`\`\`text\n${exampleSnippet}\n\`\`\``
-      : '',
-    handoffChain,
-    config.customStudioRule.trim() ? `\n## Studio Override\n${config.customStudioRule.trim()}` : '',
-  ]
-    .filter(Boolean)
-    .join('\n');
+    const checklistLines = (useArabic ? skill.checklistAr : skill.checklistEn).map(
+      (c) => `- [ ] ${c}`
+    );
+    const antiPatternLines = (useArabic ? skill.antiPatternsAr : skill.antiPatternsEn).map(
+      (a) => `- AVOID: ${a}`
+    );
+
+    const exampleSnippet = SKILL_FEW_SHOT_EXAMPLES[skill.id];
+    const handoffChain =
+      skill.handoffNextIds && skill.handoffNextIds.length > 0
+        ? `\n## Recommended Handoff Chain\nAfter finishing, emit a 4-line Handoff Packet if transitioning to: ${skill.handoffNextIds.join(', ')}`
+        : '';
+
+    body = [
+      `# ${skill.nameEn}${config.language !== 'en-canonical' ? ` (${skill.nameAr})` : ''}`,
+      ``,
+      `## Scope & Hard Budgets`,
+      `- Engine Focus: ${ENGINE_LABELS[config.engine]}`,
+      `- Target Platform: ${config.platform.toUpperCase()} | Frame Budget: ${config.targetFps} FPS (${frameBudget}) | Max Draw Calls: ${config.drawCallBudget}`,
+      `- Response Format: Diagnosis (1-2 lines) -> Plan (max 3 bullets) -> ${config.diffFirstOnly ? 'Diff-First Minimal Patch' : 'Clean Modular Implementation'} -> Verification Step`,
+      ``,
+      `## Mandatory Workflow`,
+      ...workflowLines,
+      ``,
+      `## Verification Checklist`,
+      ...checklistLines,
+      ``,
+      `## Banned Anti-Patterns`,
+      ...antiPatternLines,
+      config.includeFewShotExamples && exampleSnippet
+        ? `\n## Golden Reference Example\n\`\`\`text\n${exampleSnippet}\n\`\`\``
+        : '',
+      handoffChain,
+      skillHardenedRules.length > 0
+        ? `\n## Skill-Specific Hardening Rules\n${skillHardenedRules.map((r) => `- ${r}`).join('\n')}`
+        : '',
+      config.customStudioRule.trim() ? `\n## Studio Override\n${config.customStudioRule.trim()}` : '',
+    ]
+      .filter(Boolean)
+      .join('\n');
+  }
 
   switch (format) {
     case 'skill-md':
@@ -593,14 +886,13 @@ export function compileStandaloneSkill(
 
     case 'chatgpt-prompt': {
       const footerLine = options?.executionOnly
-        ? `Execute the developer task immediately obeying every workflow rule and checklist item above. Do NOT print an activation confirmation or wait—begin directly with Diagnosis -> Plan -> Minimal Implementation -> Verification.`
-        : `Confirm activation in 1 short line and wait for my task.`;
+        ? `Execute task immediately: Diagnosis -> Plan (<=3 bullets) -> ${config.diffFirstOnly ? 'Diff-First patch' : 'Clean code'} -> Verify. No confirmation message.`
+        : `Confirm activation in 1 short line and wait for task.`;
 
       return {
         filename: `${skill.slug}-chatgpt.txt`,
         content: [
-          `ACTIVATE SPECIALIZED SKILL: ${skill.nameEn}`,
-          `Obey these rules strictly for all responses in this chat:`,
+          `SKILL: ${skill.nameEn}`,
           ``,
           body,
           ``,
@@ -648,158 +940,8 @@ export function compileAllSkillsBundle(
 
   return [
     `# GameDev AI Skills Suite — ${skills.length} Specialist Skills (${ENGINE_LABELS[config.engine]})`,
-    `# Target: ${config.platform.toUpperCase()} · ${config.targetFps} FPS · Max ${config.drawCallBudget} Draw Calls`,
+    `# Target: ${config.platform.toUpperCase()} · ${config.targetFps} FPS · Max ${config.drawCallBudget} Draw Calls · Compression: ${config.tokenCompression}`,
     ``,
     sections.join('\n\n================================================================================\n\n'),
   ].join('\n');
-}
-
-export function createProjectSkillsZipBlob(
-  config: SkillConfig,
-  skills: StandaloneSkill[] = STANDALONE_SKILLS
-): Blob {
-  const rawEntries: ZipFileEntry[] = [];
-
-  rawEntries.push({
-    path: 'AGENTS.md',
-    content: compileAgentsMd(config, skills),
-  });
-  rawEntries.push({
-    path: 'CLAUDE.md',
-    content: compileSkillForTarget(config, 'claude-md', skills).content,
-  });
-  rawEntries.push({
-    path: 'GEMINI.md',
-    content: compileSkillForTarget(config, 'gemini-md', skills).content,
-  });
-  rawEntries.push({
-    path: '.cursorrules',
-    content: compileSkillForTarget(config, 'cursor-rules', skills).content,
-  });
-  rawEntries.push({
-    path: '.windsurfrules',
-    content: compileSkillForTarget(config, 'windsurf-rules', skills).content,
-  });
-  rawEntries.push({
-    path: '.clinerules',
-    content: compileSkillForTarget(config, 'clinerules', skills).content,
-  });
-  rawEntries.push({
-    path: '.github/copilot-instructions.md',
-    content: compileSkillForTarget(config, 'copilot-instructions', skills).content,
-  });
-
-  const customInstr = compileSkillForTarget(config, 'chatgpt-custom-instructions', skills);
-  rawEntries.push({
-    path: 'chatgpt/custom-instructions-box1.txt',
-    content: customInstr.content,
-  });
-  if (customInstr.secondaryContent) {
-    rawEntries.push({
-      path: 'chatgpt/custom-instructions-box2.txt',
-      content: customInstr.secondaryContent,
-    });
-  }
-  rawEntries.push({
-    path: 'chatgpt/custom-gpt-instructions.md',
-    content: compileSkillForTarget(config, 'chatgpt-custom-gpt', skills).content,
-  });
-  rawEntries.push({
-    path: 'chatgpt/session-activation-prompt.txt',
-    content: compileSkillForTarget(config, 'chatgpt-direct', skills).content,
-  });
-
-  for (const skill of skills) {
-    const skillMd = compileStandaloneSkill(skill, config, 'skill-md').content;
-    rawEntries.push({
-      path: `.agents/skills/${skill.slug}/SKILL.md`,
-      content: skillMd,
-    });
-    rawEntries.push({
-      path: `skills/${skill.slug}/SKILL.md`,
-      content: skillMd,
-    });
-    rawEntries.push({
-      path: `.claude/skills/${skill.slug}/SKILL.md`,
-      content: skillMd,
-    });
-    rawEntries.push({
-      path: `.cursor/rules/${skill.slug}.mdc`,
-      content: compileStandaloneSkill(skill, config, 'cursor-mdc').content,
-    });
-    rawEntries.push({
-      path: `.windsurf/rules/${skill.slug}.md`,
-      content: skillMd,
-    });
-  }
-
-  const manifest = {
-    name: 'gamedev-ai-skills-suite',
-    engine: config.engine,
-    language: config.language,
-    platform: config.platform,
-    targetFps: config.targetFps,
-    drawCallBudget: config.drawCallBudget,
-    diffFirstOnly: config.diffFirstOnly,
-    skillsCount: skills.length,
-    skills: skills.map((s) => ({
-      index: s.index,
-      id: s.id,
-      slug: s.slug,
-      categoryId: s.categoryId || 'architecture',
-      nameEn: s.nameEn,
-      path: `.agents/skills/${s.slug}/SKILL.md`,
-      cursorGlobs: formatCursorGlobs(s.cursorGlobs),
-      handoffNextIds: s.handoffNextIds || [],
-    })),
-  };
-
-  rawEntries.push({
-    path: 'skills-manifest.json',
-    content: JSON.stringify(manifest, null, 2),
-  });
-
-  rawEntries.push({
-    path: 'install-skills.sh',
-    content: [
-      `#!/usr/bin/env bash`,
-      `set -euo pipefail`,
-      `# Installs GameDev AI Skills Pack (${skills.length} skills) into the target project root`,
-      `TARGET_DIR="\${1:-.}"`,
-      `mkdir -p "$TARGET_DIR/.agents/skills" "$TARGET_DIR/.cursor/rules" "$TARGET_DIR/.windsurf/rules" "$TARGET_DIR/.claude/skills" "$TARGET_DIR/.github" "$TARGET_DIR/skills"`,
-      `cp -r .agents/skills/* "$TARGET_DIR/.agents/skills/"`,
-      `cp -r skills/* "$TARGET_DIR/skills/"`,
-      `cp -r .claude/skills/* "$TARGET_DIR/.claude/skills/"`,
-      `cp -r .cursor/rules/* "$TARGET_DIR/.cursor/rules/"`,
-      `cp -r .windsurf/rules/* "$TARGET_DIR/.windsurf/rules/"`,
-      `cp AGENTS.md CLAUDE.md GEMINI.md .cursorrules .windsurfrules .clinerules "$TARGET_DIR/"`,
-      `cp .github/copilot-instructions.md "$TARGET_DIR/.github/copilot-instructions.md"`,
-      `echo "Installed ${skills.length} GameDev AI skills into $TARGET_DIR"`,
-    ].join('\n'),
-  });
-
-  rawEntries.push({
-    path: 'install-skills.ps1',
-    content: [
-      `param([string]$TargetDir = ".")`,
-      `$ErrorActionPreference = "Stop"`,
-      `New-Item -ItemType Directory -Force -Path "$TargetDir\\.agents\\skills", "$TargetDir\\.cursor\\rules", "$TargetDir\\.windsurf\\rules", "$TargetDir\\.claude\\skills", "$TargetDir\\.github", "$TargetDir\\skills" | Out-Null`,
-      `Copy-Item -Recurse -Force ".agents\\skills\\*" "$TargetDir\\.agents\\skills\\"`,
-      `Copy-Item -Recurse -Force "skills\\*" "$TargetDir\\skills\\"`,
-      `Copy-Item -Recurse -Force ".claude\\skills\\*" "$TargetDir\\.claude\\skills\\"`,
-      `Copy-Item -Recurse -Force ".cursor\\rules\\*" "$TargetDir\\.cursor\\rules\\"`,
-      `Copy-Item -Recurse -Force ".windsurf\\rules\\*" "$TargetDir\\.windsurf\\rules\\"`,
-      `Copy-Item -Force "AGENTS.md","CLAUDE.md","GEMINI.md",".cursorrules",".windsurfrules",".clinerules" "$TargetDir\\"`,
-      `Copy-Item -Force ".github\\copilot-instructions.md" "$TargetDir\\.github\\copilot-instructions.md"`,
-      `Write-Host "Installed ${skills.length} GameDev AI skills into $TargetDir"`,
-    ].join('\n'),
-  });
-
-  // Deduplicate ZIP entries so custom skills sharing slugs never corrupt the central directory
-  const dedupedMap = new Map<string, ZipFileEntry>();
-  for (const entry of rawEntries) {
-    dedupedMap.set(entry.path, entry);
-  }
-
-  return buildZipBlob(Array.from(dedupedMap.values()));
 }

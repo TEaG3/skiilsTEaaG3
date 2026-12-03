@@ -46,8 +46,10 @@ export default function App() {
     deleteCustomSkill,
     toggleModule,
     hardenSkillRules,
+    removeHardenedSkillRule,
     chatGptSkill,
     tokenEstimate,
+    tokenSavingsPct,
     activeRuleCount,
     handoffPayload,
     handoffToTasks,
@@ -223,7 +225,7 @@ export default function App() {
               <div className="flex items-center justify-between py-2">
                 <dt className="text-slate-500 dark:text-slate-400">الحجم التقديري</dt>
                 <dd className="font-semibold text-slate-900 dark:text-slate-100 tabular-nums">
-                  ~{tokenEstimate} توكن
+                  ~{tokenEstimate} توكن{tokenSavingsPct > 0 ? ` (وفر ${tokenSavingsPct}%)` : ''}
                 </dd>
               </div>
             </dl>
@@ -251,6 +253,7 @@ export default function App() {
               allSkills={allSkills}
               onAddCustomSkill={addCustomSkill}
               onDeleteCustomSkill={deleteCustomSkill}
+              onRemoveHardenedRule={removeHardenedSkillRule}
               onHandoffToTasks={handoffToTasks}
               onHandoffToLab={handoffToLab}
             />
@@ -320,6 +323,7 @@ export default function App() {
                   config={config}
                   allSkills={allSkills}
                   onChange={setConfig}
+                  onRemoveHardenedRule={removeHardenedSkillRule}
                   onReset={resetConfig}
                   onGoToExport={() => setActiveTab('export')}
                   onGoToLab={() => setActiveTab('lab')}
@@ -358,6 +362,9 @@ export default function App() {
               allSkills={allSkills}
               handoffPayload={handoffPayload}
               onHardenSkill={hardenSkillRules}
+              onUpdateConfig={(patch) => setConfig((prev) => ({ ...prev, ...patch }))}
+              onHandoffToTasks={handoffToTasks}
+              onGoToExport={() => setActiveTab('export')}
             />
           )}
         </main>

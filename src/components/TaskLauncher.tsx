@@ -5,26 +5,55 @@ import {
   CheckCircle2,
   Copy,
   FlaskConical,
+  GitCompare,
+  Layers,
   Play,
+  RefreshCw,
   RotateCcw,
+  Scissors,
   ShieldPlus,
+  Sparkles,
   Undo2,
   Upload,
   XCircle,
 } from 'lucide-react';
 import { useEffect, useMemo, useRef, useState } from 'react';
 import type { SkillConfig, StandaloneSkill, TaskHandoffPayload } from '../types/skill';
-import { scanGameCode } from '../utils/codeScanner';
+import {
+  applyDeterministicQuickFixes,
+  routeTaskToSkills,
+  scanGameCode,
+  sliceCodeContext,
+} from '../utils/codeScanner';
+import {
+  computeLineDiff,
+  extractPrimaryCodeFromResponse,
+  formatUnifiedDiff,
+} from '../utils/diffEngine';
 import { copyTextToClipboard } from '../utils/fileActions';
 import { auditChatGPTResponse } from '../utils/responseAuditor';
-import { compileStandaloneSkill, estimateTokenCount } from '../utils/skillCompiler';
+import {
+  compileStandaloneSkill,
+  estimateTokenCount,
+  estimateTokenSavingsPct,
+} from '../utils/skillCompiler';
+import {
+  executeSkillPrompt,
+  type ExecutionIteration,
+  runSkillWithAutoCorrection,
+} from '../utils/skillExecutor';
+import {
+  GAMEDEV_PIPELINES,
+  type PipelineStageResult,
+  runSkillPipeline,
+} from '../utils/skillPipelines';
 
 interface TaskLauncherProps {
   config: SkillConfig;
   allSkills: StandaloneSkill[];
   handoffPayload?: TaskHandoffPayload | null;
   onHandoffToLab: (payload: Omit<TaskHandoffPayload, 'id'>) => void;
-  onHardenSkill: (rules: string[]) => void;
+  onHardenSkill: (rules: string[], targetSkillId?: string) => void;
 }
 
 interface TaskRecipe {
@@ -44,7 +73,19 @@ interface HandoffHistoryStep {
   previousOverrideId: string;
 }
 
-const AI_TOOLS = ['ChatGPT', 'Claude', 'Cursor', 'Gemini', 'Windsurf', 'Codex CLI'] as const;
+const AI_TOOLS = [
+  'ChatGPT',
+  'Claude',
+  'Cursor',
+  'Gemini',
+  'Windsurf',
+  'Codex CLI',
+  'Aider',
+  'Continue.dev',
+  'JetBrains Junie',
+  'DeepSeek / o3',
+  'Ollama / Local',
+] as const;
 
 const TASK_RECIPES: TaskRecipe[] = [
   {
@@ -217,14 +258,27 @@ export function TaskLauncher({
   const [copiedHandoff, setCopiedHandoff] = useState(false);
   const [hardenedSuccess, setHardenedSuccess] = useState(false);
   const [fixLoading, setFixLoading] = useState(false);
+  const [fixPhase, setFixPhase] = useState<'executing' | 'correcting' | null>(null);
   const [fixError, setFixError] = useState<string | null>(null);
   const [liveFixOutput, setLiveFixOutput] = useState('');
   const [liveFixModel, setLiveFixModel] = useState<string | null>(null);
+  const [fixIterations, setFixIterations] = useState<ExecutionIteration[]>([]);
+  const [copiedQuickFixId, setCopiedQuickFixId] = useState<string | null>(null);
   const [sourceAi, setSourceAi] = useState<string>('ChatGPT');
   const [targetAi, setTargetAi] = useState<string>('Cursor');
   const [nextHandoffSkillId, setNextHandoffSkillId] = useState<string>('');
   const [handoffBanner, setHandoffBanner] = useState<string | null>(null);
   const [handoffHistory, setHandoffHistory] = useState<HandoffHistoryStep[]>([]);
+  const [useContextSlicer, setUseContextSlicer] = useState(false);
+  const [prePatchNotice, setPrePatchNotice] = useState<string | null>(null);
+  const [preApplyBackup, setPreApplyBackup] = useState<string | null>(null);
+  const [autoHardenOnFail, setAutoHardenOnFail] = useState(true);
+  const [liveViewMode, setLiveViewMode] = useState<'full' | 'diff'>('full');
+  const [copiedDiff, setCopiedDiff] = useState(false);
+  const [selectedPipelineId, setSelectedPipelineId] = useState(GAMEDEV_PIPELINES[0].id);
+  const [pipelineRunning, setPipelineRunning] = useState(false);
+  const [pipelineActiveStage, setPipelineActiveStage] = useState<string | null>(null);
+  const [pipelineResults, setPipelineResults] = useState<PipelineStageResult[]>([]);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
 
   // Sync incoming handoff from Library or external trigger
@@ -261,11 +315,16 @@ export function TaskLauncher({
 
   const codeScan = useMemo(() => scanGameCode(userContext), [userContext]);
 
+  const routeCandidates = useMemo(
+    () => routeTaskToSkills(userContext, codeScan, allSkills, config.engine),
+    [userContext, codeScan, allSkills, config.engine]
+  );
+
   const matchedSkillId =
     skillOverrideId !== 'auto'
       ? skillOverrideId
       : activeRecipe.skillId === 'auto'
-        ? codeScan.recommendedSkillId
+        ? routeCandidates[0]?.skill.id ?? codeScan.recommendedSkillId
         : activeRecipe.skillId;
 
   const matchedSkill = useMemo(
@@ -291,15 +350,39 @@ export function TaskLauncher({
   );
 
   const liveFixAudit = useMemo(
-    () => (liveFixOutput.trim() ? auditChatGPTResponse(liveFixOutput) : null),
-    [liveFixOutput]
+    () => (liveFixOutput.trim() ? auditChatGPTResponse(liveFixOutput, undefined, config.engine) : null),
+    [liveFixOutput, config.engine]
   );
+
+  const sliceResult = useMemo(() => sliceCodeContext(userContext), [userContext]);
+
+  const contextForAi = useMemo(() => {
+    const raw = userContext.trim() || activeRecipe.sampleInput;
+    if (useContextSlicer && sliceResult.wasSliced) {
+      return sliceResult.slicedCode;
+    }
+    return raw;
+  }, [userContext, activeRecipe.sampleInput, useContextSlicer, sliceResult]);
 
   const userTaskPayload = useMemo(() => {
     const objective =
       codeScan.summaryEn && activeRecipe.skillId === 'auto' && skillOverrideId === 'auto'
         ? codeScan.summaryEn
         : activeRecipe.taskSummaryEn;
+
+    const triageHeader = [
+      `[STATIC_TRIAGE]`,
+      `BOTTLENECK: ${codeScan.triage.bottleneck}`,
+      `HYPOTHESIS: ${codeScan.triage.hypothesisEn}`,
+      codeScan.hotPathFunctions.length > 0
+        ? `HOT_PATHS: ${codeScan.hotPathFunctions.join(', ')}`
+        : '',
+      codeScan.triage.lockedSignatures.length > 0
+        ? `LOCKED_SIGNATURES: ${codeScan.triage.lockedSignatures.join(', ')}`
+        : '',
+    ]
+      .filter(Boolean)
+      .join('\n');
 
     const detectedHints =
       codeScan.issues.length > 0
@@ -308,21 +391,39 @@ export function TaskLauncher({
             .join('\n')}\n`
         : '';
 
+    const isUltraCompact =
+      config.tokenCompression === 'ultra-lean' || config.modelProfile === 'compact-local';
+
     return [
-      `TASK OBJECTIVE: ${objective}`,
+      `TASK: ${objective}`,
+      triageHeader,
       detectedHints,
-      `PROJECT CONTEXT / CODE / ISSUE:`,
-      userContext.trim() || activeRecipe.sampleInput,
-      ``,
-      `Remember: Zero greetings. Follow Diagnosis -> Plan (max 3 bullets) -> Minimal Diff/Script -> Verification Step.`,
+      `CONTEXT:`,
+      contextForAi,
+      isUltraCompact
+        ? `FORMAT: Diagnosis->Plan(<=3)->${config.diffFirstOnly ? 'DiffOnly' : 'Code'}->Verify. Zero fluff.`
+        : `\nRemember: Zero greetings. Follow Diagnosis -> Plan (max 3 bullets) -> Minimal Diff/Script -> Verification Step.`,
     ]
       .filter(Boolean)
       .join('\n');
-  }, [activeRecipe, userContext, codeScan, skillOverrideId]);
+  }, [activeRecipe, contextForAi, codeScan, skillOverrideId, config]);
+
+  const liveFixExtractedCode = useMemo(
+    () => (liveFixOutput ? extractPrimaryCodeFromResponse(liveFixOutput) : ''),
+    [liveFixOutput]
+  );
+
+  const liveFixDiffLines = useMemo(() => {
+    if (!liveFixExtractedCode) return [];
+    return computeLineDiff(userContext.trim() || activeRecipe.sampleInput, liveFixExtractedCode);
+  }, [userContext, activeRecipe.sampleInput, liveFixExtractedCode]);
 
   const combinedPrompt = useMemo(
-    () => [`APPLY THIS SKILL STRICTLY:`, compiledSkillSystem, ``, `---`, userTaskPayload].join('\n'),
-    [compiledSkillSystem, userTaskPayload]
+    () =>
+      config.tokenCompression === 'ultra-lean' || config.modelProfile === 'compact-local'
+        ? [compiledSkillSystem, `---`, userTaskPayload].join('\n')
+        : [`APPLY THIS SKILL STRICTLY:`, compiledSkillSystem, ``, `---`, userTaskPayload].join('\n'),
+    [compiledSkillSystem, userTaskPayload, config.tokenCompression, config.modelProfile]
   );
 
   const nextSkillObj = useMemo(
@@ -367,6 +468,10 @@ export function TaskLauncher({
   ]);
 
   const tokens = estimateTokenCount(combinedPrompt);
+  const tokenSavingsPct = useMemo(
+    () => estimateTokenSavingsPct(config, allSkills),
+    [config, allSkills]
+  );
 
   const handleCopy = async () => {
     if (await copyTextToClipboard(combinedPrompt)) {
@@ -425,33 +530,58 @@ export function TaskLauncher({
     });
   };
 
-  const runSimulation = async (customPromptOverride?: string) => {
+  const maybeAutoHardenLive = (responseText: string) => {
+    if (!autoHardenOnFail || !responseText.trim()) return;
+    const audited = auditChatGPTResponse(responseText, undefined, config.engine);
+    if (audited.failCount > 0 && audited.suggestedHardeningRules.length > 0) {
+      onHardenSkill(audited.suggestedHardeningRules, matchedSkill.id);
+      setHardenedSuccess(true);
+      window.setTimeout(() => setHardenedSuccess(false), 2600);
+    }
+  };
+
+  const runSimulation = async (
+    customPromptOverride?: string,
+    autoCorrect = false
+  ) => {
     setFixLoading(true);
+    setFixPhase('executing');
     setFixError(null);
     setLiveFixModel(null);
     setHardenedSuccess(false);
     try {
-      const response = await fetch('/api/simulate-skill', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
+      if (autoCorrect && !customPromptOverride) {
+        const loop = await runSkillWithAutoCorrection({
+          systemInstruction: compiledSkillSystem,
+          userPrompt: userTaskPayload,
+          targetEngine: config.engine,
+          autoCorrect: true,
+          onPhaseChange: setFixPhase,
+        });
+        setLiveFixModel(loop.finalModel);
+        setLiveFixOutput(loop.finalOutput);
+        setFixIterations(loop.iterations);
+        if (loop.finalAudit.failCount > 0 && autoHardenOnFail) {
+          maybeAutoHardenLive(loop.finalOutput);
+        }
+      } else {
+        const result = await executeSkillPrompt({
           systemInstruction: compiledSkillSystem,
           userPrompt: customPromptOverride ?? userTaskPayload,
-        }),
-      });
-      const data = (await response.json()) as { text?: string; model?: string; error?: string };
-      if (!response.ok) {
-        setFixError(data.error || `Request failed with status ${response.status}.`);
-        return;
+          mode: customPromptOverride ? 'correct' : 'execute',
+        });
+        setLiveFixModel(result.model);
+        setLiveFixOutput(result.text);
+        setFixIterations([]);
+        maybeAutoHardenLive(result.text);
       }
-      setLiveFixModel(data.model ?? null);
-      setLiveFixOutput(data.text ?? '');
     } catch (err: unknown) {
       setFixError(
         err instanceof Error ? err.message : 'Unable to reach /api/simulate-skill endpoint.'
       );
     } finally {
       setFixLoading(false);
+      setFixPhase(null);
     }
   };
 
@@ -465,14 +595,86 @@ export function TaskLauncher({
       '',
       liveFixAudit.combinedFollowUpPrompt,
     ].join('\n');
-    void runSimulation(retryPayload);
+    void runSimulation(retryPayload, false);
   };
 
   const handleHardenFromLiveFix = () => {
     if (!liveFixAudit?.suggestedHardeningRules.length) return;
-    onHardenSkill(liveFixAudit.suggestedHardeningRules);
+    onHardenSkill(liveFixAudit.suggestedHardeningRules, matchedSkill.id);
     setHardenedSuccess(true);
     window.setTimeout(() => setHardenedSuccess(false), 2200);
+  };
+
+  const handleApplyPrePatch = () => {
+    const res = applyDeterministicQuickFixes(userContext);
+    if (res.appliedCount === 0) return;
+    setPreApplyBackup(userContext);
+    setUserContext(res.patchedCode);
+    setPrePatchNotice(
+      `تم تطبيق ${res.appliedCount} إصلاح حتمي محلياً (0 توكن): ${res.appliedTitles.join(' · ')}`
+    );
+  };
+
+  const handleApplyLivePatchToContext = () => {
+    if (!liveFixExtractedCode) return;
+    setPreApplyBackup(userContext);
+    setUserContext(liveFixExtractedCode);
+    setPrePatchNotice(
+      `تم تطبيق الرقعة النظيفة من ${matchedSkill.index}. ${matchedSkill.nameAr} على الكود مع حفظ نسخة للتراجع.`
+    );
+  };
+
+  const handleUndoApplyPatch = () => {
+    if (preApplyBackup === null) return;
+    setUserContext(preApplyBackup);
+    setPreApplyBackup(null);
+    setPrePatchNotice('تم التراجع عن آخر تطبيق واستعادة الكود السابق.');
+  };
+
+  const handleCopyUnifiedDiff = async () => {
+    if (!liveFixExtractedCode) return;
+    const patch = formatUnifiedDiff(userContext.trim() || activeRecipe.sampleInput, liveFixExtractedCode);
+    if (await copyTextToClipboard(patch)) {
+      setCopiedDiff(true);
+      window.setTimeout(() => setCopiedDiff(false), 1800);
+    }
+  };
+
+  const handleRunSelectedPipeline = async (
+    startStageIndex = 0,
+    resumeContext?: string
+  ) => {
+    const preset =
+      GAMEDEV_PIPELINES.find((p) => p.id === selectedPipelineId) ?? GAMEDEV_PIPELINES[0];
+    setPipelineRunning(true);
+    if (startStageIndex === 0) {
+      setPipelineResults([]);
+    } else {
+      setPipelineResults((prev) => prev.filter((r) => r.stageIndex < startStageIndex));
+    }
+    setFixError(null);
+    try {
+      await runSkillPipeline({
+        skillIds: preset.skillIds,
+        allSkills,
+        config,
+        initialContext: resumeContext ?? contextForAi,
+        startStageIndex,
+        onStageStart: (idx, sk) => {
+          setPipelineActiveStage(`المرحلة ${idx + 1}/${preset.skillIds.length}: ${sk.nameAr}`);
+        },
+        onStageComplete: (stageRes) => {
+          setPipelineResults((prev) => [...prev, stageRes]);
+        },
+      });
+    } catch (err: unknown) {
+      setFixError(
+        err instanceof Error ? err.message : 'Unable to complete multi-skill pipeline.'
+      );
+    } finally {
+      setPipelineRunning(false);
+      setPipelineActiveStage(null);
+    }
   };
 
   const handleFileUpload = async (e: React.ChangeEvent<HTMLInputElement>) => {
@@ -510,14 +712,38 @@ export function TaskLauncher({
         </div>
 
         <div className="flex flex-wrap items-center gap-2.5 shrink-0">
+          <label className="inline-flex cursor-pointer items-center gap-1.5 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 px-2.5 py-2 text-xs font-medium text-slate-700 dark:text-slate-300 whitespace-nowrap shrink-0">
+            <input
+              type="checkbox"
+              checked={autoHardenOnFail}
+              onChange={(e) => setAutoHardenOnFail(e.target.checked)}
+              className="h-3.5 w-3.5 rounded border-slate-300 text-blue-700 focus:ring-blue-700"
+            />
+            <span>تقسية تلقائية للمهارة</span>
+          </label>
           <button
             type="button"
             disabled={fixLoading}
-            onClick={() => void runSimulation()}
+            onClick={() => void runSimulation(undefined, true)}
+            className="inline-flex items-center gap-2 rounded-lg border border-blue-700 dark:border-blue-500 bg-blue-50 dark:bg-blue-950/40 px-3.5 py-2 text-xs font-semibold text-blue-900 dark:text-blue-200 hover:bg-blue-100 dark:hover:bg-blue-950 disabled:opacity-60 whitespace-nowrap shrink-0"
+          >
+            <RefreshCw className={`h-3.5 w-3.5 ${fixLoading ? 'animate-spin' : ''}`} />
+            <span>
+              {fixLoading
+                ? fixPhase === 'correcting'
+                  ? 'جاري التصحيح الذاتي...'
+                  : 'جاري التنفيذ...'
+                : 'تنفيذ + تصحيح ذاتي'}
+            </span>
+          </button>
+          <button
+            type="button"
+            disabled={fixLoading}
+            onClick={() => void runSimulation(undefined, false)}
             className="inline-flex items-center gap-2 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 px-3.5 py-2 text-xs font-semibold text-slate-900 dark:text-slate-100 hover:bg-slate-50 dark:hover:bg-slate-800 disabled:opacity-60 whitespace-nowrap shrink-0"
           >
             <Play className="h-3.5 w-3.5 text-blue-700 dark:text-blue-400" />
-            <span>{fixLoading ? 'جاري الإصلاح...' : 'توليد الإصلاح الفوري هنا'}</span>
+            <span>توليد سريع هنا</span>
           </button>
 
           <button
@@ -638,11 +864,40 @@ export function TaskLauncher({
                   <Upload className="h-3.5 w-3.5" />
                   <span>رفع ملف كود / شيدر</span>
                 </button>
+                {codeScan.quickFixes.length > 0 && (
+                  <button
+                    type="button"
+                    onClick={handleApplyPrePatch}
+                    className="inline-flex items-center gap-1.5 rounded-lg border border-emerald-700 dark:border-emerald-600 bg-emerald-50 dark:bg-emerald-950/40 px-3 py-1.5 text-xs font-semibold text-emerald-900 dark:text-emerald-200 hover:bg-emerald-100 dark:hover:bg-emerald-950 whitespace-nowrap shrink-0"
+                  >
+                    <Sparkles className="h-3.5 w-3.5" />
+                    <span>تطبيق {codeScan.quickFixes.length} إصلاح محلياً (0 توكن)</span>
+                  </button>
+                )}
+                {sliceResult.wasSliced && (
+                  <button
+                    type="button"
+                    onClick={() => setUseContextSlicer((v) => !v)}
+                    className={`inline-flex items-center gap-1.5 rounded-lg border px-3 py-1.5 text-xs font-semibold transition-colors whitespace-nowrap shrink-0 tabular-nums ${
+                      useContextSlicer
+                        ? 'border-blue-700 bg-blue-700 text-white'
+                        : 'border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 text-slate-800 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-slate-800'
+                    }`}
+                  >
+                    <Scissors className="h-3.5 w-3.5" />
+                    <span>
+                      {useContextSlicer
+                        ? `تقطيع السياق مفعل (وفر ${sliceResult.savingsPct}%)`
+                        : `تقطيع السياق الذكي (وفر ${sliceResult.savingsPct}%)`}
+                    </span>
+                  </button>
+                )}
                 <button
                   type="button"
                   onClick={() => {
                     setUserContext(activeRecipe.sampleInput);
                     setUploadedFileName(null);
+                    setPrePatchNotice(null);
                     setHandoffHistory([]);
                     setLiveFixOutput('');
                     setFixError(null);
@@ -653,6 +908,33 @@ export function TaskLauncher({
                 </button>
               </div>
             </div>
+
+            {(prePatchNotice || preApplyBackup !== null) && (
+              <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-emerald-200 dark:border-emerald-900/60 bg-emerald-50/70 dark:bg-emerald-950/30 px-3 py-2 text-xs text-emerald-900 dark:text-emerald-200">
+                <span>{prePatchNotice || 'تم تعديل الكود محلياً مع حفظ نسخة سابقة.'}</span>
+                <div className="flex items-center gap-3 shrink-0">
+                  {preApplyBackup !== null && (
+                    <button
+                      type="button"
+                      onClick={handleUndoApplyPatch}
+                      className="inline-flex items-center gap-1 font-semibold hover:underline whitespace-nowrap"
+                    >
+                      <Undo2 className="h-3.5 w-3.5" />
+                      <span>تراجع عن التطبيق</span>
+                    </button>
+                  )}
+                  {prePatchNotice && (
+                    <button
+                      type="button"
+                      onClick={() => setPrePatchNotice(null)}
+                      className="font-semibold hover:underline whitespace-nowrap"
+                    >
+                      إخفاء
+                    </button>
+                  )}
+                </div>
+              </div>
+            )}
 
             {uploadedFileName && (
               <div className="flex items-center justify-between rounded-lg border border-blue-200 dark:border-blue-900/60 bg-blue-50/50 dark:bg-blue-950/30 px-3 py-2 text-xs text-blue-900 dark:text-blue-300">
@@ -713,6 +995,58 @@ export function TaskLauncher({
                 </div>
               </div>
 
+              <div className="flex flex-wrap items-center gap-x-4 gap-y-1 border-t border-slate-200 dark:border-slate-800 pt-2.5 text-[11px] text-slate-600 dark:text-slate-300">
+                <span>
+                  <strong className="text-slate-900 dark:text-slate-100">تشخيص الاختناق:</strong>{' '}
+                  {codeScan.triage.bottleneckLabelAr}{' '}
+                  <span className="font-mono-code text-slate-500" dir="ltr">
+                    ({codeScan.triage.bottleneck})
+                  </span>
+                </span>
+                {codeScan.hotPathFunctions.length > 0 && (
+                  <span>
+                    <strong className="text-slate-900 dark:text-slate-100">المسار الساخن:</strong>{' '}
+                    <span className="font-mono-code" dir="ltr">
+                      {codeScan.hotPathFunctions.join(', ')}
+                    </span>
+                  </span>
+                )}
+                {codeScan.triage.lockedSignatures.length > 0 && (
+                  <span>
+                    <strong className="text-slate-900 dark:text-slate-100">التوقيعات المقفلة:</strong>{' '}
+                    <span className="font-mono-code" dir="ltr">
+                      {codeScan.triage.lockedSignatures.slice(0, 5).join(', ')}
+                    </span>
+                  </span>
+                )}
+              </div>
+
+              {routeCandidates.length > 0 && (
+                <div className="flex flex-wrap items-center gap-2 border-t border-slate-200 dark:border-slate-800 pt-3 text-xs">
+                  <span className="font-semibold text-slate-700 dark:text-slate-300">
+                    أعلى المهارات المرشحة:
+                  </span>
+                  {routeCandidates.map((cand) => {
+                    const isSelected = matchedSkill.id === cand.skill.id;
+                    return (
+                      <button
+                        key={cand.skill.id}
+                        type="button"
+                        onClick={() => setSkillOverrideId(cand.skill.id)}
+                        title={cand.reasonsAr.join(' · ')}
+                        className={`rounded-md border px-2.5 py-1 text-xs font-medium transition-colors whitespace-nowrap shrink-0 tabular-nums ${
+                          isSelected
+                            ? 'border-blue-700 dark:border-blue-500 bg-blue-50 dark:bg-blue-950/50 text-blue-900 dark:text-blue-200'
+                            : 'border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 text-slate-700 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800'
+                        }`}
+                      >
+                        {cand.skill.index}. {cand.skill.nameAr} ({cand.confidencePct}%)
+                      </button>
+                    );
+                  })}
+                </div>
+              )}
+
               {codeScan.issues.length > 0 ? (
                 <div className="divide-y divide-slate-200 dark:divide-slate-800 rounded-lg border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900">
                   {codeScan.issues.map((issue) => (
@@ -736,6 +1070,56 @@ export function TaskLauncher({
                   لم تُرصد مخالفات نمطية مباشرة في النص المدخل — تم تجهيز البرومبت بالمهارة المناسبة.
                 </p>
               )}
+
+              {codeScan.quickFixes.length > 0 && (
+                <div className="space-y-2 border-t border-slate-200 dark:border-slate-800 pt-3">
+                  <p className="text-xs font-bold text-slate-900 dark:text-slate-100">
+                    تصحيحات فورية حتمية جاهزة للنسخ (بدون انتظار نموذج):
+                  </p>
+                  <div className="space-y-2">
+                    {codeScan.quickFixes.map((fix) => (
+                      <div
+                        key={fix.id}
+                        className="rounded-lg border border-emerald-200 dark:border-emerald-900/60 bg-white dark:bg-slate-900 p-3 space-y-2"
+                      >
+                        <div className="flex items-center justify-between gap-2 text-xs">
+                          <span className="font-semibold text-slate-900 dark:text-slate-100 tabular-nums">
+                            سطر {fix.line}: {fix.titleAr}
+                          </span>
+                          <button
+                            type="button"
+                            onClick={async () => {
+                              if (await copyTextToClipboard(fix.afterSnippet)) {
+                                setCopiedQuickFixId(fix.id);
+                                window.setTimeout(() => setCopiedQuickFixId(null), 1600);
+                              }
+                            }}
+                            className="inline-flex items-center gap-1 rounded-md border border-slate-300 dark:border-slate-700 px-2.5 py-1 text-xs font-medium text-slate-800 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-slate-800 whitespace-nowrap shrink-0"
+                          >
+                            {copiedQuickFixId === fix.id ? (
+                              <>
+                                <Check className="h-3 w-3 text-emerald-600" />
+                                <span>تم النسخ</span>
+                              </>
+                            ) : (
+                              <>
+                                <Copy className="h-3 w-3" />
+                                <span>نسخ البديل</span>
+                              </>
+                            )}
+                          </button>
+                        </div>
+                        <pre
+                          dir="ltr"
+                          className="overflow-x-auto rounded bg-slate-900 dark:bg-slate-950 p-2.5 text-[11px] leading-relaxed text-emerald-300 font-mono-code whitespace-pre-wrap"
+                        >
+                          {fix.afterSnippet}
+                        </pre>
+                      </div>
+                    ))}
+                  </div>
+                </div>
+              )}
             </div>
 
             {/* Live Fix Result Section (if executed or loading or error) */}
@@ -752,6 +1136,9 @@ export function TaskLauncher({
                         درجة الامتثال: {liveFixAudit.readinessScore}/100 · نسبة الإشارة:{' '}
                         {liveFixAudit.signalToNoiseRatio}% · الكود: {liveFixAudit.codeBlocksCount}{' '}
                         كتل
+                        {fixIterations.length > 1
+                          ? ` · تحسّن حلقة التصحيح: ${fixIterations[0].audit.readinessScore} → ${fixIterations[1].audit.readinessScore}/100`
+                          : ''}
                       </p>
                     )}
                   </div>
@@ -834,12 +1221,95 @@ export function TaskLauncher({
                 ) : (
                   liveFixOutput && (
                     <>
-                      <pre
-                        dir="auto"
-                        className="max-h-[360px] overflow-auto rounded-lg bg-slate-900 dark:bg-slate-950 dark:border dark:border-slate-800 p-4 text-xs leading-relaxed text-slate-100 font-mono-code whitespace-pre-wrap"
-                      >
-                        {liveFixOutput}
-                      </pre>
+                      {liveFixExtractedCode && (
+                        <div className="flex flex-wrap items-center justify-between gap-2">
+                          <div className="inline-flex items-center gap-1 rounded-lg border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 p-0.5 text-xs">
+                            <button
+                              type="button"
+                              onClick={() => setLiveViewMode('full')}
+                              className={`rounded-md px-2.5 py-1 font-semibold transition-colors whitespace-nowrap ${
+                                liveViewMode === 'full'
+                                  ? 'bg-slate-900 dark:bg-blue-700 text-white'
+                                  : 'text-slate-600 dark:text-slate-300 hover:text-slate-900'
+                              }`}
+                            >
+                              الرد الكامل
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => setLiveViewMode('diff')}
+                              className={`inline-flex items-center gap-1 rounded-md px-2.5 py-1 font-semibold transition-colors whitespace-nowrap ${
+                                liveViewMode === 'diff'
+                                  ? 'bg-slate-900 dark:bg-blue-700 text-white'
+                                  : 'text-slate-600 dark:text-slate-300 hover:text-slate-900'
+                              }`}
+                            >
+                              <GitCompare className="h-3 w-3" />
+                              <span>معاينة الفروقات (Diff)</span>
+                            </button>
+                          </div>
+
+                          <div className="flex flex-wrap items-center gap-2 shrink-0">
+                            <button
+                              type="button"
+                              onClick={handleApplyLivePatchToContext}
+                              className="inline-flex items-center gap-1 rounded-md border border-emerald-700 dark:border-emerald-600 bg-emerald-50 dark:bg-emerald-950/50 px-2.5 py-1 text-xs font-semibold text-emerald-900 dark:text-emerald-200 hover:bg-emerald-100 dark:hover:bg-emerald-950 whitespace-nowrap shrink-0"
+                            >
+                              <Sparkles className="h-3 w-3" />
+                              <span>تطبيق التعديل على الكود</span>
+                            </button>
+                            <button
+                              type="button"
+                              onClick={handleCopyUnifiedDiff}
+                              className="inline-flex items-center gap-1 rounded-md border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 px-2.5 py-1 text-xs font-semibold text-slate-800 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-slate-800 whitespace-nowrap shrink-0"
+                            >
+                              {copiedDiff ? (
+                                <>
+                                  <Check className="h-3 w-3 text-emerald-600" />
+                                  <span>تم نسخ Diff</span>
+                                </>
+                              ) : (
+                                <>
+                                  <Copy className="h-3 w-3" />
+                                  <span>نسخ Unified Diff</span>
+                                </>
+                              )}
+                            </button>
+                          </div>
+                        </div>
+                      )}
+
+                      {liveViewMode === 'diff' && liveFixExtractedCode ? (
+                        <div
+                          dir="ltr"
+                          className="max-h-[360px] overflow-auto rounded-lg border border-slate-800 bg-slate-950 p-3 text-[11px] leading-relaxed font-mono-code"
+                        >
+                          {liveFixDiffLines.map((line, dIdx) => (
+                            <div
+                              key={dIdx}
+                              className={`px-2 py-0.5 whitespace-pre-wrap ${
+                                line.kind === 'add'
+                                  ? 'bg-emerald-950/70 text-emerald-300'
+                                  : line.kind === 'del'
+                                    ? 'bg-rose-950/70 text-rose-300'
+                                    : 'text-slate-400'
+                              }`}
+                            >
+                              <span className="inline-block w-5 select-none opacity-70">
+                                {line.kind === 'add' ? '+' : line.kind === 'del' ? '-' : ' '}
+                              </span>
+                              {line.text}
+                            </div>
+                          ))}
+                        </div>
+                      ) : (
+                        <pre
+                          dir="auto"
+                          className="max-h-[360px] overflow-auto rounded-lg bg-slate-900 dark:bg-slate-950 dark:border dark:border-slate-800 p-4 text-xs leading-relaxed text-slate-100 font-mono-code whitespace-pre-wrap"
+                        >
+                          {liveFixOutput}
+                        </pre>
+                      )}
                       {liveFixAudit && (
                         <div className="flex flex-wrap items-center gap-3 text-xs">
                           {liveFixAudit.findings.map((f) => (
@@ -868,6 +1338,124 @@ export function TaskLauncher({
                 )}
               </div>
             )}
+
+            {/* Multi-Skill Automated DAG Pipeline */}
+            <div className="rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 p-4 space-y-3">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div className="flex items-center gap-2 text-xs font-bold text-slate-900 dark:text-slate-100">
+                  <Layers className="h-4 w-4 text-blue-700 dark:text-blue-400" />
+                  <span>تشغيل سلسلة مهارات تلقائية (Multi-Skill Pipeline)</span>
+                </div>
+                <span className="text-[11px] text-slate-500 dark:text-slate-400">
+                  يمرر عقد تسليم مضغوط تلقائياً من كل مهارة للتالية مع تصحيح ذاتي
+                </span>
+              </div>
+
+              <div className="flex flex-col gap-2.5 sm:flex-row sm:items-center">
+                <select
+                  aria-label="اختيار سلسلة المهارات"
+                  value={selectedPipelineId}
+                  onChange={(e) => setSelectedPipelineId(e.target.value)}
+                  className="flex-1 rounded-lg border border-slate-300 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 px-3 py-2 text-xs font-semibold text-slate-900 dark:text-slate-100 focus:border-blue-700 focus:outline-none"
+                >
+                  {GAMEDEV_PIPELINES.map((pipe) => (
+                    <option key={pipe.id} value={pipe.id}>
+                      {pipe.titleAr}
+                    </option>
+                  ))}
+                </select>
+                <button
+                  type="button"
+                  disabled={pipelineRunning || fixLoading}
+                  onClick={() => void handleRunSelectedPipeline()}
+                  className="inline-flex items-center justify-center gap-1.5 rounded-lg bg-slate-900 dark:bg-blue-700 px-4 py-2 text-xs font-semibold text-white hover:bg-slate-800 dark:hover:bg-blue-800 disabled:opacity-60 whitespace-nowrap shrink-0"
+                >
+                  <RefreshCw className={`h-3.5 w-3.5 ${pipelineRunning ? 'animate-spin' : ''}`} />
+                  <span>{pipelineRunning ? pipelineActiveStage || 'جاري التنفيذ...' : 'تشغيل السلسلة كاملة'}</span>
+                </button>
+              </div>
+
+              <p className="text-[11px] text-slate-500 dark:text-slate-400">
+                {GAMEDEV_PIPELINES.find((p) => p.id === selectedPipelineId)?.descAr}
+              </p>
+
+              {pipelineResults.length > 0 && (
+                <div className="space-y-2 border-t border-slate-100 dark:border-slate-800 pt-3">
+                  {pipelineResults.map((stage) => {
+                    const activePipe =
+                      GAMEDEV_PIPELINES.find((p) => p.id === selectedPipelineId) ??
+                      GAMEDEV_PIPELINES[0];
+                    const hasNextStage = stage.stageIndex + 1 < activePipe.skillIds.length;
+                    return (
+                      <div
+                        key={stage.stageIndex}
+                        className="rounded-lg border border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-slate-950 p-3 space-y-2"
+                      >
+                        <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
+                          <span className="font-bold text-slate-900 dark:text-slate-100">
+                            المرحلة {stage.stageIndex + 1}: {stage.skill.index}. {stage.skill.nameAr}
+                          </span>
+                          <div className="flex flex-wrap items-center gap-2.5 tabular-nums">
+                            <span className="font-semibold text-emerald-700 dark:text-emerald-400">
+                              الامتثال: {stage.audit.readinessScore}/100
+                            </span>
+                            <span className="text-slate-500 dark:text-slate-400">
+                              {stage.durationMs}ms
+                            </span>
+                            <button
+                              type="button"
+                              onClick={() => {
+                                setLiveFixOutput(stage.output);
+                                setSkillOverrideId(stage.skill.id);
+                              }}
+                              className="font-semibold text-blue-700 dark:text-blue-400 hover:underline whitespace-nowrap shrink-0"
+                            >
+                              عرض النتيجة الكاملة
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => {
+                                setPreApplyBackup(userContext);
+                                const extracted = extractPrimaryCodeFromResponse(stage.output);
+                                setUserContext(extracted || stage.handoffState);
+                                setSkillOverrideId(stage.skill.id);
+                                setPrePatchNotice(
+                                  `تمت استعادة مخرجات المرحلة ${stage.stageIndex + 1} (${stage.skill.nameAr}) كسياق حالي.`
+                                );
+                              }}
+                              className="font-semibold text-slate-700 dark:text-slate-300 hover:underline whitespace-nowrap shrink-0"
+                            >
+                              استعادة كسياق
+                            </button>
+                            {hasNextStage && (
+                              <button
+                                type="button"
+                                disabled={pipelineRunning || fixLoading}
+                                onClick={() =>
+                                  void handleRunSelectedPipeline(
+                                    stage.stageIndex + 1,
+                                    stage.handoffState
+                                  )
+                                }
+                                className="font-semibold text-emerald-700 dark:text-emerald-400 hover:underline disabled:opacity-50 whitespace-nowrap shrink-0"
+                              >
+                                استكمال السلسلة من هنا
+                              </button>
+                            )}
+                          </div>
+                        </div>
+                        <pre
+                          dir="ltr"
+                          className="max-h-28 overflow-auto rounded bg-slate-900 p-2 text-[10px] leading-relaxed text-slate-200 font-mono-code whitespace-pre-wrap"
+                        >
+                          {stage.handoffState}
+                        </pre>
+                      </div>
+                    );
+                  })}
+                </div>
+              )}
+            </div>
 
             {/* Multi-AI & Skill Handoff Protocol Bar */}
             <div className="rounded-xl border border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-slate-950 p-4 space-y-3">
@@ -972,7 +1560,7 @@ export function TaskLauncher({
                 2. البرومبت النهائي المحقون بالمهارة ونتائج الفحص
               </span>
               <span className="text-xs text-slate-500 dark:text-slate-400 tabular-nums">
-                ~{tokens} توكن
+                ~{tokens} توكن{tokenSavingsPct > 0 ? ` (وفر ${tokenSavingsPct}%)` : ''}
               </span>
             </div>
 

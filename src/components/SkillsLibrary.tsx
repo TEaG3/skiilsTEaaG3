@@ -20,10 +20,10 @@ import type {
   TaskHandoffPayload,
 } from '../types/skill';
 import { copyTextToClipboard, downloadBlobFile, downloadTextFile } from '../utils/fileActions';
+import { createProjectSkillsZipBlob } from '../utils/packageBuilder';
 import {
   compileAllSkillsBundle,
   compileStandaloneSkill,
-  createProjectSkillsZipBlob,
   estimateTokenCount,
 } from '../utils/skillCompiler';
 
@@ -32,6 +32,7 @@ interface SkillsLibraryProps {
   allSkills: StandaloneSkill[];
   onAddCustomSkill: (skill: StandaloneSkill) => void;
   onDeleteCustomSkill: (id: string) => void;
+  onRemoveHardenedRule: (skillId: string, ruleIndex: number) => void;
   onHandoffToTasks: (payload: Omit<TaskHandoffPayload, 'id'>) => void;
   onHandoffToLab: (payload: Omit<TaskHandoffPayload, 'id'>) => void;
 }
@@ -48,6 +49,7 @@ export function SkillsLibrary({
   allSkills,
   onAddCustomSkill,
   onDeleteCustomSkill,
+  onRemoveHardenedRule,
   onHandoffToTasks,
   onHandoffToLab,
 }: SkillsLibraryProps) {
@@ -646,6 +648,33 @@ export function SkillsLibrary({
                 </ul>
               </div>
             </div>
+
+            {(config.perSkillHardening[selectedSkill.id]?.length ?? 0) > 0 && (
+              <div className="rounded-lg border border-blue-200 dark:border-blue-900/60 bg-blue-50/40 dark:bg-blue-950/20 p-4 space-y-2">
+                <p className="text-xs font-bold text-blue-900 dark:text-blue-200">
+                  قواعد التقسية المكتسبة لهذه المهارة ({config.perSkillHardening[selectedSkill.id].length})
+                </p>
+                <div className="space-y-1.5">
+                  {config.perSkillHardening[selectedSkill.id].map((rule, rIdx) => (
+                    <div
+                      key={rIdx}
+                      className="flex items-center justify-between gap-2 rounded-md border border-blue-200 dark:border-blue-900/50 bg-white dark:bg-slate-900 px-3 py-1.5 text-xs"
+                    >
+                      <span dir="ltr" className="font-mono-code text-slate-800 dark:text-slate-200">
+                        {rule}
+                      </span>
+                      <button
+                        type="button"
+                        onClick={() => onRemoveHardenedRule(selectedSkill.id, rIdx)}
+                        className="text-rose-700 dark:text-rose-400 hover:underline whitespace-nowrap shrink-0"
+                      >
+                        حذف
+                      </button>
+                    </div>
+                  ))}
+                </div>
+              </div>
+            )}
 
             {/* Direct Handoff Actions */}
             <div className="flex flex-wrap items-center justify-between gap-3 border-t border-slate-100 dark:border-slate-800 pt-4 text-xs text-slate-600 dark:text-slate-400">

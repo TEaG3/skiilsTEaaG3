@@ -7,9 +7,13 @@ import {
   downloadTextFile,
 } from '../utils/fileActions';
 import {
-  compileSkillForTarget,
+  buildProjectPackage,
   createProjectSkillsZipBlob,
+} from '../utils/packageBuilder';
+import {
+  compileSkillForTarget,
   estimateTokenCount,
+  estimateTokenSavingsPct,
 } from '../utils/skillCompiler';
 
 interface MultiAiExporterProps {
@@ -117,6 +121,46 @@ const EXPORT_TARGETS: {
       'احفظ الملف باسم .clinerules في المجلد الرئيسي للمشروع.',
     ],
   },
+  {
+    id: 'aider-conventions',
+    label: 'Aider CLI (CONVENTIONS.md)',
+    platformHint: 'يعمل مع Claude و GPT و DeepSeek و Qwen و Ollama',
+    installStepsAr: [
+      'ضع CONVENTIONS.md مع .aider.conf.yml في جذر المشروع وسيقرؤه Aider تلقائياً.',
+    ],
+  },
+  {
+    id: 'continue-rules',
+    label: 'Continue.dev (.continue/rules/*.md)',
+    platformHint: 'قواعد دائمة التفعيل في VS Code و JetBrains',
+    installStepsAr: [
+      'احفظ الملف في المسار .continue/rules/gamedev-architect.md داخل المشروع.',
+    ],
+  },
+  {
+    id: 'junie-guidelines',
+    label: 'JetBrains Junie / Rider AI (.junie/guidelines.md)',
+    platformHint: 'موجه لـ Rider (Unity C# / Unreal C++) وبيئات JetBrains',
+    installStepsAr: [
+      'احفظ الملف في المسار .junie/guidelines.md في المجلد الرئيسي للمشروع.',
+    ],
+  },
+  {
+    id: 'reasoning-o-system',
+    label: 'نماذج التفكير (o3 / o4 / DeepSeek R1)',
+    platformHint: 'قيود صلبة وعقد مخرجات دون حشو يشتت سلاسل التفكير',
+    installStepsAr: [
+      'الصق النص في System Prompt عند استخدام OpenAI o3/o4 أو DeepSeek R1 أو Thinking.',
+    ],
+  },
+  {
+    id: 'compact-local-system',
+    label: 'النماذج المحلية والخفيفة (Ollama / Qwen / Llama)',
+    platformHint: 'صيغة مضغوطة (~500–950 توكن) توفر حتى ~70% من السياق',
+    installStepsAr: [
+      'الصق النص في System Prompt لـ Ollama أو LM Studio أو Flash-Lite للحفاظ على السياق.',
+    ],
+  },
 ];
 
 export function MultiAiExporter({
@@ -127,6 +171,25 @@ export function MultiAiExporter({
   const [activeTarget, setActiveTarget] = useState<ExportTargetId>('chatgpt-direct');
   const [copiedPrimary, setCopiedPrimary] = useState(false);
   const [copiedSecondary, setCopiedSecondary] = useState(false);
+  const [inspectPath, setInspectPath] = useState<string>('skills-manifest.json');
+
+  const packageReport = useMemo(
+    () => buildProjectPackage(config, allSkills),
+    [config, allSkills]
+  );
+
+  const inspectedEntry = useMemo(
+    () =>
+      packageReport.entries.find((e) => e.path === inspectPath) ??
+      packageReport.entries.find((e) => e.path === 'skills-manifest.json') ??
+      packageReport.entries[0],
+    [packageReport, inspectPath]
+  );
+
+  const inspectedChecksum = useMemo(
+    () => packageReport.checksums.find((c) => c.path === inspectedEntry?.path),
+    [packageReport, inspectedEntry]
+  );
 
   const compiled = useMemo(
     () => compileSkillForTarget(config, activeTarget, allSkills),
@@ -136,6 +199,10 @@ export function MultiAiExporter({
   const targetMeta = EXPORT_TARGETS.find((t) => t.id === activeTarget)!;
   const tokenCount = estimateTokenCount(
     compiled.content + (compiled.secondaryContent ?? '')
+  );
+  const tokenSavingsPct = useMemo(
+    () => estimateTokenSavingsPct(config, allSkills),
+    [config, allSkills]
   );
 
   const copyText = async (text: string, isSecondary = false) => {
@@ -234,6 +301,7 @@ export function MultiAiExporter({
                 </h2>
                 <p className="text-xs text-slate-500 dark:text-slate-400 tabular-nums">
                   الملف: {compiled.filename} · الطول: {compiled.content.length} حرف · التقدير: ~{tokenCount} توكن
+                  {tokenSavingsPct > 0 ? ` · توفير التوكن: ~${tokenSavingsPct}%` : ''}
                 </p>
               </div>
               <div className="flex items-center gap-2 shrink-0">
@@ -334,15 +402,22 @@ export function MultiAiExporter({
             )}
           </div>
 
-          <section className="rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 p-5 space-y-3">
-            <div className="flex flex-col gap-1 sm:flex-row sm:items-center sm:justify-between">
-              <h3 className="text-sm font-bold text-slate-900 dark:text-slate-100">
-                هيكل حزمة الـ ZIP الشاملة ({allSkills.length} مهارة متخصصة)
-              </h3>
+          <section className="rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 p-5 space-y-4">
+            <div className="flex flex-col gap-2 sm:flex-row sm:items-center sm:justify-between">
+              <div>
+                <h3 className="text-sm font-bold text-slate-900 dark:text-slate-100">
+                  سلامة حزمة الـ ZIP الشاملة وفحص الملفات ({allSkills.length} مهارة)
+                </h3>
+                <p className="text-xs text-slate-500 dark:text-slate-400 tabular-nums">
+                  {packageReport.fileCount} ملفاً · {(packageReport.totalBytes / 1024).toFixed(1)} KB
+                  · روابط التسليم المكسورة: {packageReport.brokenHandoffs.length} · CRC32 موثق لكل ملف
+                </p>
+              </div>
               <span className="text-xs text-slate-500 dark:text-slate-400">
-                جاهز للاستخراج مباشرة في جذر المشروع مع سكربت تثبيت تلقائي
+                يشمل .github/instructions/*.instructions.md و verify-skills.sh
               </span>
             </div>
+
             <div className="grid grid-cols-1 gap-2.5 text-xs text-slate-700 dark:text-slate-300 sm:grid-cols-2 lg:grid-cols-3">
               <div className="rounded-lg border border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-slate-950 p-3 space-y-1">
                 <p className="font-mono-code font-semibold text-slate-900 dark:text-slate-100" dir="ltr">
@@ -370,29 +445,76 @@ export function MultiAiExporter({
               </div>
               <div className="rounded-lg border border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-slate-950 p-3 space-y-1">
                 <p className="font-mono-code font-semibold text-slate-900 dark:text-slate-100" dir="ltr">
+                  .github/instructions/*.instructions.md
+                </p>
+                <p className="text-slate-500 dark:text-slate-400">
+                  توجيهات Copilot التلقائية بوسوم applyTo لكل مهارة
+                </p>
+              </div>
+              <div className="rounded-lg border border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-slate-950 p-3 space-y-1">
+                <p className="font-mono-code font-semibold text-slate-900 dark:text-slate-100" dir="ltr">
                   AGENTS.md & GEMINI.md
                 </p>
                 <p className="text-slate-500 dark:text-slate-400">
-                  موجه اختيار المهارة لـ Codex و Gemini CLI
+                  موجه اختيار المهارة لـ Codex و Gemini CLI و .clinerules
                 </p>
               </div>
               <div className="rounded-lg border border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-slate-950 p-3 space-y-1">
                 <p className="font-mono-code font-semibold text-slate-900 dark:text-slate-100" dir="ltr">
-                  .github/copilot-instructions.md
+                  CONVENTIONS.md & .continue/ & .junie/
                 </p>
                 <p className="text-slate-500 dark:text-slate-400">
-                  توجيهات GitHub Copilot و .clinerules
+                  توافق كامل مع Aider و Continue.dev و JetBrains Junie / Rider
                 </p>
               </div>
               <div className="rounded-lg border border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-slate-950 p-3 space-y-1">
                 <p className="font-mono-code font-semibold text-slate-900 dark:text-slate-100" dir="ltr">
-                  install-skills.sh / .ps1
+                  tools/skill-router.mjs & .mcp/
                 </p>
                 <p className="text-slate-500 dark:text-slate-400">
-                  تثبيت سريع لمستوى المستخدم في Linux/macOS/Windows
+                  جسر التحميل عند الطلب + prompts + سكربت التثبيت والتحقق
                 </p>
               </div>
             </div>
+
+            {inspectedEntry && (
+              <div className="space-y-2 border-t border-slate-100 dark:border-slate-800 pt-4">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div className="flex items-center gap-2 text-xs">
+                    <label
+                      htmlFor="zip-file-inspector"
+                      className="font-semibold text-slate-700 dark:text-slate-300"
+                    >
+                      معاينة ملف من داخل الـ ZIP:
+                    </label>
+                    <select
+                      id="zip-file-inspector"
+                      value={inspectedEntry.path}
+                      onChange={(e) => setInspectPath(e.target.value)}
+                      dir="ltr"
+                      className="max-w-[300px] rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 px-2.5 py-1.5 text-xs font-mono-code text-slate-900 dark:text-slate-100 focus:border-blue-700 focus:outline-none"
+                    >
+                      {packageReport.entries.map((entry) => (
+                        <option key={entry.path} value={entry.path}>
+                          {entry.path}
+                        </option>
+                      ))}
+                    </select>
+                  </div>
+                  {inspectedChecksum && (
+                    <span className="text-xs text-slate-500 dark:text-slate-400 font-mono-code tabular-nums" dir="ltr">
+                      CRC32: {inspectedChecksum.crc32} · {inspectedChecksum.bytes} B
+                    </span>
+                  )}
+                </div>
+                <pre
+                  dir="ltr"
+                  className="max-h-[220px] overflow-auto rounded-lg bg-slate-900 dark:bg-slate-950 dark:border dark:border-slate-800 p-3.5 text-[11px] leading-relaxed text-slate-100 font-mono-code whitespace-pre-wrap"
+                >
+                  {inspectedEntry.content.slice(0, 6000)}
+                </pre>
+              </div>
+            )}
           </section>
         </div>
       </div>

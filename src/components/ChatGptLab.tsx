@@ -1,35 +1,149 @@
 import {
   AlertTriangle,
+  BarChart3,
   Check,
   CheckCircle2,
   Copy,
+  FileCode2,
   Play,
   RefreshCw,
   RotateCcw,
   ShieldPlus,
+  SlidersHorizontal,
+  Sparkles,
+  Wand2,
   XCircle,
 } from 'lucide-react';
 import { useEffect, useMemo, useState } from 'react';
 import { CHATGPT_BENCHMARKS } from '../data/chatgptBenchmarks';
-import type { SkillConfig, StandaloneSkill, TaskHandoffPayload } from '../types/skill';
+import type {
+  BenchmarkTest,
+  EngineTarget,
+  ModelProfileId,
+  SkillConfig,
+  StandaloneSkill,
+  TaskHandoffPayload,
+  TokenCompressionMode,
+} from '../types/skill';
 import { copyTextToClipboard } from '../utils/fileActions';
 import { auditChatGPTResponse } from '../utils/responseAuditor';
-import { compileSkillForTarget, compileStandaloneSkill } from '../utils/skillCompiler';
+import {
+  compileSkillForTarget,
+  compileStandaloneSkill,
+  estimateTokenCount,
+} from '../utils/skillCompiler';
+import {
+  executeSkillPrompt,
+  type ExecutionIteration,
+  runSkillWithAutoCorrection,
+} from '../utils/skillExecutor';
 
 interface ChatGptLabProps {
   config: SkillConfig;
   allSkills: StandaloneSkill[];
   handoffPayload?: TaskHandoffPayload | null;
-  onHardenSkill: (rules: string[]) => void;
+  onHardenSkill: (rules: string[], targetSkillId?: string) => void;
+  onUpdateConfig: (patch: Partial<SkillConfig>) => void;
+  onHandoffToTasks: (payload: Omit<TaskHandoffPayload, 'id'>) => void;
+  onGoToExport: () => void;
+}
+
+interface CompressionBenchmarkRow {
+  mode: TokenCompressionMode;
+  labelAr: string;
+  inputTokens: number;
+  outputWords: number;
+  readinessScore: number;
+  durationMs: number;
+}
+
+interface CompressionBenchmarkRun {
+  id: string;
+  createdAt: string;
+  testTitleAr: string;
+  skillLabelAr: string;
+  rows: CompressionBenchmarkRow[];
+}
+
+interface RefinedSkillRecord {
+  score: number;
+  bestMode: TokenCompressionMode;
+  inputTokens: number;
+  savedPct: number;
+  updatedAt: string;
 }
 
 const STORAGE_KEY = 'gamedev_skill_chatgpt_checklist_v1';
+const COMP_BENCH_STORAGE_KEY = 'gamedev_compression_benchmark_log_v1';
+const REFINED_SKILLS_STORAGE_KEY = 'gamedev_skill_refinement_progress_v1';
+
+function findBestBenchmarkIdForSkill(skillId: string): string {
+  if (
+    [
+      'skill-03-render',
+      'skill-11-lighting-hdr',
+      'skill-24-compute-gpu',
+      'skill-28-threejs-webgl',
+    ].includes(skillId)
+  ) {
+    return 'test-render-drawcalls';
+  }
+  if (['skill-02-cleancode', 'skill-01-architect'].includes(skillId)) {
+    return 'test-spaghetti-refactor';
+  }
+  if (
+    ['skill-04-3d-blender', 'skill-29-blender-lod-bake', 'skill-30-rigging-skinning'].includes(
+      skillId
+    )
+  ) {
+    return 'test-blender-3d-batch';
+  }
+  if (skillId === 'skill-05-animation') {
+    return 'test-animation-footslide';
+  }
+  if (['skill-23-shader-opt', 'skill-21-vfx-particles', 'skill-25-procgen-terrain'].includes(skillId)) {
+    return 'test-shader-alu';
+  }
+  if (['skill-06-debug', 'skill-13-async-jobs', 'skill-35-automated-qa'].includes(skillId)) {
+    return 'test-debug-rootcause';
+  }
+  if (['skill-08-input-feel', 'skill-14-physics-movement', 'skill-15-camera-juice'].includes(skillId)) {
+    return 'test-diff-discipline';
+  }
+  if (skillId === 'skill-07-anti-hallucination') {
+    return 'test-anti-hallucination';
+  }
+  if (
+    [
+      'skill-12-memory-gc',
+      'skill-18-save-serialization',
+      'skill-33-multiplayer-netcode',
+      'skill-34-save-migration',
+    ].includes(skillId)
+  ) {
+    return 'test-physics-pool-save';
+  }
+  if (
+    [
+      'skill-09-ai-enemies',
+      'skill-10-ui-ux-rtl',
+      'skill-17-combat-hitbox',
+      'skill-32-boss-director',
+    ].includes(skillId)
+  ) {
+    return 'test-ai-ui-rtl';
+  }
+  return 'test-render-drawcalls';
+}
 
 export function ChatGptLab({
   config,
   allSkills,
   handoffPayload,
   onHardenSkill,
+  onUpdateConfig,
+  onHandoffToTasks,
+  onGoToExport,
 }: ChatGptLabProps) {
   const [selectedTestId, setSelectedTestId] = useState(CHATGPT_BENCHMARKS[0].id);
   const [selectedSkillId, setSelectedSkillId] = useState<string>('master');
@@ -39,8 +153,34 @@ export function ChatGptLab({
   const [hardenedSuccess, setHardenedSuccess] = useState(false);
   const [pastedResponse, setPastedResponse] = useState('');
   const [simLoading, setSimLoading] = useState(false);
+  const [simPhase, setSimPhase] = useState<'executing' | 'correcting' | null>(null);
   const [simError, setSimError] = useState<string | null>(null);
   const [simModel, setSimModel] = useState<string | null>(null);
+  const [simIterations, setSimIterations] = useState<ExecutionIteration[]>([]);
+  const [compBenchLoading, setCompBenchLoading] = useState(false);
+  const [compBenchRows, setCompBenchRows] = useState<CompressionBenchmarkRow[]>([]);
+  const [autoHardenOnFail, setAutoHardenOnFail] = useState(true);
+  const [autoApplyOptimalMode, setAutoApplyOptimalMode] = useState(true);
+  const [refiningPipeline, setRefiningPipeline] = useState(false);
+  const [refinementNote, setRefinementNote] = useState<string | null>(null);
+  const [compBenchHistory, setCompBenchHistory] = useState<CompressionBenchmarkRun[]>(() => {
+    try {
+      const saved = localStorage.getItem(COMP_BENCH_STORAGE_KEY);
+      return saved ? JSON.parse(saved) : [];
+    } catch {
+      return [];
+    }
+  });
+  const [refinedSkillsMap, setRefinedSkillsMap] = useState<Record<string, RefinedSkillRecord>>(
+    () => {
+      try {
+        const saved = localStorage.getItem(REFINED_SKILLS_STORAGE_KEY);
+        return saved ? JSON.parse(saved) : {};
+      } catch {
+        return {};
+      }
+    }
+  );
   const [handoffBanner, setHandoffBanner] = useState<string | null>(null);
 
   const [checkedMap, setCheckedMap] = useState<Record<string, boolean>>(() => {
@@ -59,6 +199,22 @@ export function ChatGptLab({
       // Ignore storage quota errors
     }
   }, [checkedMap]);
+
+  useEffect(() => {
+    try {
+      localStorage.setItem(COMP_BENCH_STORAGE_KEY, JSON.stringify(compBenchHistory));
+    } catch {
+      // Ignore storage quota errors
+    }
+  }, [compBenchHistory]);
+
+  useEffect(() => {
+    try {
+      localStorage.setItem(REFINED_SKILLS_STORAGE_KEY, JSON.stringify(refinedSkillsMap));
+    } catch {
+      // Ignore storage quota errors
+    }
+  }, [refinedSkillsMap]);
 
   // Apply incoming handoff from SkillsLibrary or TaskLauncher
   useEffect(() => {
@@ -125,8 +281,8 @@ export function ChatGptLab({
 
   const auditReport = useMemo(() => {
     if (!pastedResponse.trim()) return null;
-    return auditChatGPTResponse(pastedResponse, activeTest);
-  }, [pastedResponse, activeTest]);
+    return auditChatGPTResponse(pastedResponse, activeTest, config.engine);
+  }, [pastedResponse, activeTest, config.engine]);
 
   const toggleCheckItem = (testId: string, itemId: string) => {
     const key = `${testId}:${itemId}`;
@@ -176,7 +332,10 @@ export function ChatGptLab({
 
   const handleApplyHardening = () => {
     if (!auditReport?.suggestedHardeningRules.length) return;
-    onHardenSkill(auditReport.suggestedHardeningRules);
+    onHardenSkill(
+      auditReport.suggestedHardeningRules,
+      selectedSkillId === 'master' ? undefined : selectedSkillId
+    );
     setHardenedSuccess(true);
     window.setTimeout(() => setHardenedSuccess(false), 2200);
   };
@@ -192,37 +351,80 @@ export function ChatGptLab({
     });
   };
 
-  const executeSimulation = async (userPrompt: string) => {
+  const maybeAutoHarden = (responseText: string) => {
+    if (!autoHardenOnFail || !responseText.trim()) return;
+    const audited = auditChatGPTResponse(responseText, activeTest, config.engine);
+    if (audited.failCount > 0 && audited.suggestedHardeningRules.length > 0) {
+      onHardenSkill(
+        audited.suggestedHardeningRules,
+        selectedSkillId === 'master' ? undefined : selectedSkillId
+      );
+      setHardenedSuccess(true);
+      window.setTimeout(() => setHardenedSuccess(false), 2600);
+    }
+  };
+
+  const executeSimulation = async (
+    userPrompt: string,
+    mode: 'execute' | 'correct' = 'execute'
+  ) => {
     setSimLoading(true);
+    setSimPhase(mode === 'correct' ? 'correcting' : 'executing');
     setSimError(null);
     setSimModel(null);
     try {
-      const response = await fetch('/api/simulate-skill', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          systemInstruction: liveSimulationInstruction,
-          userPrompt,
-        }),
+      const result = await executeSkillPrompt({
+        systemInstruction: liveSimulationInstruction,
+        userPrompt,
+        mode,
       });
-      const data = (await response.json()) as { text?: string; model?: string; error?: string };
-      if (!response.ok) {
-        setSimError(data.error || `Simulation request failed with status ${response.status}.`);
-        return;
-      }
-      setSimModel(data.model ?? null);
-      setPastedResponse(data.text ?? '');
+      setSimModel(result.model);
+      setPastedResponse(result.text);
+      if (mode === 'execute') setSimIterations([]);
+      maybeAutoHarden(result.text);
     } catch (err: unknown) {
       setSimError(
         err instanceof Error ? err.message : 'Unable to reach /api/simulate-skill endpoint.'
       );
     } finally {
       setSimLoading(false);
+      setSimPhase(null);
     }
   };
 
   const handleRunLiveSimulation = () => {
-    void executeSimulation(activeTest.promptForChatGPT);
+    void executeSimulation(activeTest.promptForChatGPT, 'execute');
+  };
+
+  const handleRunClosedLoopSimulation = async () => {
+    setSimLoading(true);
+    setSimPhase('executing');
+    setSimError(null);
+    setSimModel(null);
+    setSimIterations([]);
+    try {
+      const loopResult = await runSkillWithAutoCorrection({
+        systemInstruction: liveSimulationInstruction,
+        userPrompt: activeTest.promptForChatGPT,
+        targetEngine: config.engine,
+        benchmark: activeTest,
+        autoCorrect: true,
+        onPhaseChange: setSimPhase,
+      });
+      setSimModel(loopResult.finalModel);
+      setPastedResponse(loopResult.finalOutput);
+      setSimIterations(loopResult.iterations);
+      if (loopResult.finalAudit.failCount > 0 && autoHardenOnFail) {
+        maybeAutoHarden(loopResult.finalOutput);
+      }
+    } catch (err: unknown) {
+      setSimError(
+        err instanceof Error ? err.message : 'Unable to reach /api/simulate-skill endpoint.'
+      );
+    } finally {
+      setSimLoading(false);
+      setSimPhase(null);
+    }
   };
 
   const handleRetryWithCorrection = () => {
@@ -234,8 +436,220 @@ export function ChatGptLab({
       '--- MANDATORY AUDIT CORRECTIONS ---',
       auditReport.combinedFollowUpPrompt,
     ].join('\n\n');
-    void executeSimulation(correctionPrompt);
+    void executeSimulation(correctionPrompt, 'correct');
   };
+
+  const handleRunCompressionBenchmark = async (
+    testOverride?: BenchmarkTest,
+    extraHardeningRules?: string[]
+  ) => {
+    const benchmarkTest = testOverride ?? activeTest;
+    setCompBenchLoading(true);
+    setSimError(null);
+    setCompBenchRows([]);
+    const modes: { id: 'standard' | 'compact' | 'ultra-lean'; labelAr: string }[] = [
+      { id: 'standard', labelAr: 'قياسي كامل' },
+      { id: 'compact', labelAr: 'مضغوط متوازن' },
+      { id: 'ultra-lean', labelAr: 'توفير أقصى (Micro-DSL)' },
+    ];
+    try {
+      const chosenSkill =
+        selectedSkillId === 'master'
+          ? null
+          : allSkills.find((s) => s.id === selectedSkillId) ?? null;
+
+      const mergedPerSkill = { ...(config.perSkillHardening ?? {}) };
+      let mergedGlobalRule = config.customStudioRule;
+      if (extraHardeningRules?.length) {
+        if (chosenSkill) {
+          const prev = mergedPerSkill[chosenSkill.id] ?? [];
+          mergedPerSkill[chosenSkill.id] = Array.from(new Set([...prev, ...extraHardeningRules]));
+        } else {
+          mergedGlobalRule = [mergedGlobalRule, ...extraHardeningRules].filter(Boolean).join('\n');
+        }
+      }
+
+      const rows: CompressionBenchmarkRow[] = [];
+      for (const m of modes) {
+        const modeConfig: SkillConfig = {
+          ...config,
+          customStudioRule: mergedGlobalRule,
+          perSkillHardening: mergedPerSkill,
+          tokenCompression: m.id,
+          modelProfile: m.id === 'ultra-lean' ? 'compact-local' : 'universal',
+        };
+        const sysPrompt = chosenSkill
+          ? compileStandaloneSkill(chosenSkill, modeConfig, 'chatgpt-prompt', {
+              executionOnly: true,
+            }).content
+          : [
+              compileSkillForTarget(modeConfig, 'universal-skill-md', allSkills).content,
+              'Execute immediately: Diagnosis -> Plan (<=3) -> Code -> Verify.',
+            ].join('\n');
+
+        const res = await executeSkillPrompt({
+          systemInstruction: sysPrompt,
+          userPrompt: benchmarkTest.promptForChatGPT,
+          mode: 'execute',
+        });
+        const audit = auditChatGPTResponse(res.text, benchmarkTest, config.engine);
+        rows.push({
+          mode: m.id,
+          labelAr: m.labelAr,
+          inputTokens: estimateTokenCount(sysPrompt + benchmarkTest.promptForChatGPT),
+          outputWords: audit.wordCount,
+          readinessScore: audit.readinessScore,
+          durationMs: res.durationMs,
+        });
+        setCompBenchRows([...rows]);
+      }
+      if (rows.length > 0) {
+        const skillLabel = chosenSkill
+          ? `${chosenSkill.index}. ${chosenSkill.nameAr}`
+          : 'المهارة الشاملة (Master)';
+        const runEntry: CompressionBenchmarkRun = {
+          id: `${Date.now()}`,
+          createdAt: new Date().toLocaleTimeString('en-GB', {
+            hour: '2-digit',
+            minute: '2-digit',
+          }),
+          testTitleAr: `${benchmarkTest.index}. ${benchmarkTest.titleAr}`,
+          skillLabelAr: skillLabel,
+          rows,
+        };
+        setCompBenchHistory((prev) => [runEntry, ...prev].slice(0, 8));
+      }
+      return rows;
+    } catch (err: unknown) {
+      setSimError(
+        err instanceof Error ? err.message : 'Unable to run compression benchmark.'
+      );
+      return [];
+    } finally {
+      setCompBenchLoading(false);
+    }
+  };
+
+  const handleRunFiveStepRefinement = async () => {
+    const matchedTestId =
+      selectedSkillId === 'master'
+        ? activeTest.id
+        : findBestBenchmarkIdForSkill(selectedSkillId);
+    const targetTest =
+      CHATGPT_BENCHMARKS.find((t) => t.id === matchedTestId) ?? activeTest;
+    setSelectedTestId(targetTest.id);
+    setRefiningPipeline(true);
+    setSimError(null);
+    setRefinementNote('الخطوة 2/5: جاري تشغيل اختبار الضغط والتصحيح الذاتي المغلق...');
+
+    try {
+      setSimLoading(true);
+      setSimPhase('executing');
+      const loopResult = await runSkillWithAutoCorrection({
+        systemInstruction: liveSimulationInstruction,
+        userPrompt: targetTest.promptForChatGPT,
+        targetEngine: config.engine,
+        benchmark: targetTest,
+        autoCorrect: true,
+        onPhaseChange: setSimPhase,
+      });
+      setSimModel(loopResult.finalModel);
+      setPastedResponse(loopResult.finalOutput);
+      setSimIterations(loopResult.iterations);
+      setSimLoading(false);
+      setSimPhase(null);
+
+      // Step 3: Targeted hardening if any gaps remain
+      let hardenedCount = 0;
+      let newlyAddedRules: string[] = [];
+      if (
+        autoHardenOnFail &&
+        (loopResult.finalAudit.failCount > 0 || loopResult.finalAudit.warnCount > 0) &&
+        loopResult.finalAudit.suggestedHardeningRules.length > 0
+      ) {
+        setRefinementNote('الخطوة 3/5: جاري تقسية المهارة المستهدفة بالقواعد الوقائية...');
+        newlyAddedRules = loopResult.finalAudit.suggestedHardeningRules;
+        onHardenSkill(
+          newlyAddedRules,
+          selectedSkillId === 'master' ? undefined : selectedSkillId
+        );
+        hardenedCount = newlyAddedRules.length;
+        setHardenedSuccess(true);
+        window.setTimeout(() => setHardenedSuccess(false), 2600);
+      }
+
+      if (loopResult.finalAudit.matchedChecklistIds.length > 0) {
+        setCheckedMap((prev) => {
+          const next = { ...prev };
+          for (const itemId of loopResult.finalAudit.matchedChecklistIds) {
+            next[`${targetTest.id}:${itemId}`] = true;
+          }
+          return next;
+        });
+      }
+
+      // Step 4: 3-Tier compression calibration
+      setRefinementNote('الخطوة 4/5: جاري معايرة التوكن مقابل الامتثال عبر أوضاع الضغط الثلاثة...');
+      const benchRows = await handleRunCompressionBenchmark(targetTest, newlyAddedRules);
+      if (benchRows.length > 0) {
+        const std = benchRows.find((r) => r.mode === 'standard') ?? benchRows[0];
+        const leanPass = [...benchRows]
+          .reverse()
+          .find((r) => r.readinessScore >= 85 || r.readinessScore >= std.readinessScore - 4);
+        const winner = leanPass ?? std;
+        const savedPct =
+          std.inputTokens > 0
+            ? Math.max(0, Math.round(((std.inputTokens - winner.inputTokens) / std.inputTokens) * 100))
+            : 0;
+
+        if (autoApplyOptimalMode) {
+          onUpdateConfig({
+            tokenCompression: winner.mode,
+            modelProfile:
+              winner.mode === 'ultra-lean' && config.modelProfile === 'universal'
+                ? 'compact-local'
+                : config.modelProfile,
+          });
+        }
+
+        setRefinedSkillsMap((prev) => ({
+          ...prev,
+          [selectedSkillId]: {
+            score: winner.readinessScore,
+            bestMode: winner.mode,
+            inputTokens: winner.inputTokens,
+            savedPct,
+            updatedAt: new Date().toLocaleTimeString('en-GB', {
+              hour: '2-digit',
+              minute: '2-digit',
+            }),
+          },
+        }));
+
+        setRefinementNote(
+          `تم صقل المهارة بنجاح (الامتثال: ${winner.readinessScore}/100 · الوضع الأنسب: ${winner.labelAr} · توفير ${savedPct}% توكن${hardenedCount > 0 ? ` · حقن ${hardenedCount} قواعد وقائية` : ''}). انتقل للخطوة 5 للاختبار على كود حقيقي أو التصدير.`
+        );
+      } else {
+        setRefinementNote('اكتمل الاختبار والتدقيق. يمكنك الآن الانتقال للخطوة 5.');
+      }
+    } catch (err: unknown) {
+      setSimError(
+        err instanceof Error ? err.message : 'Unable to complete 5-step skill refinement.'
+      );
+      setRefinementNote(null);
+    } finally {
+      setSimLoading(false);
+      setSimPhase(null);
+      setRefiningPipeline(false);
+    }
+  };
+
+  const selectedHardenedRulesCount =
+    selectedSkillId === 'master'
+      ? 0
+      : (config.perSkillHardening?.[selectedSkillId]?.length ?? 0);
+  const refinedCount = Object.keys(refinedSkillsMap).filter((id) => id !== 'master').length;
+  const activeRefinementRecord = refinedSkillsMap[selectedSkillId];
 
   return (
     <div className="space-y-6">
@@ -311,33 +725,164 @@ export function ChatGptLab({
         </div>
       )}
 
-      {/* 3-Step Quick Launch Strip */}
-      <div className="grid grid-cols-1 gap-4 rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 p-5 md:grid-cols-3">
-        <div className="space-y-1">
-          <p className="text-xs font-semibold text-slate-900 dark:text-slate-100">
-            الخطوة 1 · تفعيل أو محاكاة
-          </p>
-          <p className="text-xs leading-relaxed text-slate-600 dark:text-slate-300">
-            اضغط «محاكاة حية للمهارة» للتجربة الفورية داخل المنصة، أو انسخ المهارة لمحادثة ChatGPT.
-          </p>
+      {/* 5-Step Guided Skill-Refinement Studio */}
+      <section className="rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 p-5 space-y-4">
+        <div className="flex flex-col gap-3 lg:flex-row lg:items-center lg:justify-between">
+          <div className="space-y-1">
+            <div className="flex flex-wrap items-center gap-2">
+              <Sparkles className="h-4 w-4 text-blue-700 dark:text-blue-400" />
+              <h2 className="text-sm font-bold text-slate-900 dark:text-slate-100">
+                معالج صقل المهارات الـ 35 (المسار الكامل في 5 خطوات)
+              </h2>
+              <span className="text-xs font-semibold text-emerald-700 dark:text-emerald-400 tabular-nums">
+                المصقولة: {refinedCount}/{allSkills.length}
+              </span>
+              {selectedHardenedRulesCount > 0 && (
+                <span className="text-xs font-medium text-blue-700 dark:text-blue-400 tabular-nums">
+                  · {selectedHardenedRulesCount} قواعد وقائية مخصصة
+                </span>
+              )}
+            </div>
+            <p className="text-xs text-slate-600 dark:text-slate-300">
+              يضبط السياق ← يختبر المهارة على أصعب سيناريو ← يحقن القواعد الوقائية في المهارة فقط ← يعاير التوكن ← يرسلك للكود الحقيقي والتصدير.
+            </p>
+          </div>
+
+          <div className="flex flex-wrap items-center gap-2.5 shrink-0">
+            <label className="inline-flex cursor-pointer items-center gap-1.5 rounded-lg border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 px-2.5 py-1.5 text-xs font-medium text-slate-700 dark:text-slate-300 whitespace-nowrap shrink-0">
+              <input
+                type="checkbox"
+                checked={autoApplyOptimalMode}
+                onChange={(e) => setAutoApplyOptimalMode(e.target.checked)}
+                className="h-3.5 w-3.5 rounded border-slate-300 text-blue-700 focus:ring-blue-700"
+              />
+              <span>اعتماد أقل وضع توكن ناجح تلقائياً</span>
+            </label>
+            <button
+              type="button"
+              disabled={refiningPipeline || simLoading || compBenchLoading}
+              onClick={() => void handleRunFiveStepRefinement()}
+              className="inline-flex items-center gap-2 rounded-lg bg-blue-700 px-4 py-2 text-xs font-semibold text-white hover:bg-blue-800 disabled:opacity-60 whitespace-nowrap shrink-0"
+            >
+              <RefreshCw className={`h-3.5 w-3.5 ${refiningPipeline ? 'animate-spin' : ''}`} />
+              <span>
+                {refiningPipeline
+                  ? 'جاري الصقل الآلي...'
+                  : 'صقل هذه المهارة آلياً (الخطوات 2–4)'}
+              </span>
+            </button>
+          </div>
         </div>
-        <div className="space-y-1">
-          <p className="text-xs font-semibold text-slate-900 dark:text-slate-100">
-            الخطوة 2 · اختبار الضغط
-          </p>
-          <p className="text-xs leading-relaxed text-slate-600 dark:text-slate-300">
-            اختر اختباراً من القائمة العشرية التي تغطي الريندر، الكود، Blender، الشيدر، والأنميشن.
-          </p>
+
+        {/* Step 1 Quick Context Controls + Step 5 Real-Code & Export Actions */}
+        <div className="grid grid-cols-1 gap-3 border-t border-slate-100 dark:border-slate-800 pt-3 md:grid-cols-4">
+          <div className="space-y-1">
+            <label className="flex items-center gap-1 text-[11px] font-semibold text-slate-700 dark:text-slate-300">
+              <SlidersHorizontal className="h-3 w-3 text-blue-700 dark:text-blue-400" />
+              <span>1أ. المحرك المستهدف</span>
+            </label>
+            <select
+              value={config.engine}
+              onChange={(e) => onUpdateConfig({ engine: e.target.value as EngineTarget })}
+              className="w-full rounded-lg border border-slate-300 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 px-2.5 py-1.5 text-xs font-semibold text-slate-900 dark:text-slate-100"
+            >
+              <option value="universal">عام (كل المحركات)</option>
+              <option value="unity">Unity</option>
+              <option value="unreal">Unreal Engine</option>
+              <option value="godot">Godot</option>
+              <option value="threejs">Three.js / WebGL</option>
+              <option value="blender">Blender 3D / bpy</option>
+            </select>
+          </div>
+
+          <div className="space-y-1">
+            <label className="text-[11px] font-semibold text-slate-700 dark:text-slate-300 block">
+              1ب. ملف النموذج والتوكن
+            </label>
+            <select
+              value={config.modelProfile}
+              onChange={(e) => onUpdateConfig({ modelProfile: e.target.value as ModelProfileId })}
+              className="w-full rounded-lg border border-slate-300 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 px-2.5 py-1.5 text-xs font-semibold text-slate-900 dark:text-slate-100"
+            >
+              <option value="universal">عام (ChatGPT / Claude / Gemini)</option>
+              <option value="reasoning">تفكير عميق (o3 / DeepSeek R1)</option>
+              <option value="coding-ide">أدوات الكود (Cursor / Claude Code)</option>
+              <option value="compact-local">مضغوط محلي (Ollama / Qwen Micro-DSL)</option>
+            </select>
+          </div>
+
+          <div className="space-y-1">
+            <label className="text-[11px] font-semibold text-slate-700 dark:text-slate-300 block">
+              1ج. مطابقة اختبار الضغط
+            </label>
+            <button
+              type="button"
+              onClick={() => {
+                const bestId =
+                  selectedSkillId === 'master'
+                    ? activeTest.id
+                    : findBestBenchmarkIdForSkill(selectedSkillId);
+                setSelectedTestId(bestId);
+              }}
+              className="w-full rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 px-2.5 py-1.5 text-xs font-semibold text-slate-800 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-slate-800 whitespace-nowrap"
+            >
+              تحديد الاختبار الأنسب للمهارة
+            </button>
+          </div>
+
+          <div className="space-y-1">
+            <label className="text-[11px] font-semibold text-slate-700 dark:text-slate-300 block">
+              5. تطبيق على كود حقيقي وتصدير
+            </label>
+            <div className="flex items-center gap-1.5">
+              <button
+                type="button"
+                onClick={() =>
+                  onHandoffToTasks({
+                    skillId:
+                      selectedSkillId === 'master' ? allSkills[0]?.id : selectedSkillId,
+                    sourceLabelAr: `تم تمرير المهارة المصقولة (${
+                      selectedSkillId === 'master' ? 'الشاملة' : selectedSkillId
+                    }) للتطبيق على كود حقيقي`,
+                  })
+                }
+                className="flex-1 inline-flex items-center justify-center gap-1 rounded-lg border border-blue-700 dark:border-blue-500 bg-blue-50 dark:bg-blue-950/40 px-2.5 py-1.5 text-[11px] font-semibold text-blue-900 dark:text-blue-200 hover:bg-blue-100 whitespace-nowrap"
+              >
+                <Wand2 className="h-3 w-3" />
+                <span>منشئ المهام</span>
+              </button>
+              <button
+                type="button"
+                onClick={onGoToExport}
+                className="inline-flex items-center justify-center gap-1 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 px-2.5 py-1.5 text-[11px] font-semibold text-slate-800 dark:text-slate-200 hover:bg-slate-50 whitespace-nowrap"
+              >
+                <FileCode2 className="h-3 w-3" />
+                <span>تصدير</span>
+              </button>
+            </div>
+          </div>
         </div>
-        <div className="space-y-1">
-          <p className="text-xs font-semibold text-slate-900 dark:text-slate-100">
-            الخطوة 3 · الفحص وتقوية المهارة
-          </p>
-          <p className="text-xs leading-relaxed text-slate-600 dark:text-slate-300">
-            يفحص المدقق الرد آلياً ويولّد رسالة تصحيح أو يضيف قاعدة دائمة لإغلاق أي ثغرة.
-          </p>
-        </div>
-      </div>
+
+        {(refinementNote || activeRefinementRecord) && (
+          <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-emerald-200 dark:border-emerald-900/60 bg-emerald-50/60 dark:bg-emerald-950/30 px-3.5 py-2 text-xs text-emerald-900 dark:text-emerald-200">
+            <span>
+              {refinementNote ||
+                `آخر صقل للمهارة (${activeRefinementRecord?.updatedAt}): الامتثال ${activeRefinementRecord?.score}/100 · الوضع الأنسب ${activeRefinementRecord?.bestMode} (~${activeRefinementRecord?.inputTokens} توكن، توفير ${activeRefinementRecord?.savedPct}%)`}
+            </span>
+            {activeRefinementRecord && config.tokenCompression !== activeRefinementRecord.bestMode && (
+              <button
+                type="button"
+                onClick={() =>
+                  onUpdateConfig({ tokenCompression: activeRefinementRecord.bestMode })
+                }
+                className="font-bold text-blue-700 dark:text-blue-400 hover:underline whitespace-nowrap shrink-0"
+              >
+                تطبيق الوضع الأنسب ({activeRefinementRecord.bestMode})
+              </button>
+            )}
+          </div>
+        )}
+      </section>
 
       <div className="grid grid-cols-1 gap-6 lg:grid-cols-12">
         {/* Benchmark Test Selector */}
@@ -396,11 +941,35 @@ export function ChatGptLab({
                 <button
                   type="button"
                   disabled={simLoading}
-                  onClick={handleRunLiveSimulation}
+                  onClick={() => void handleRunClosedLoopSimulation()}
                   className="inline-flex items-center gap-1.5 rounded-lg bg-blue-700 px-3.5 py-2 text-xs font-semibold text-white hover:bg-blue-800 disabled:opacity-60 whitespace-nowrap shrink-0"
                 >
-                  <Play className="h-3.5 w-3.5" />
-                  <span>{simLoading ? 'جاري المحاكاة...' : 'محاكاة حية بالمهارة'}</span>
+                  <RefreshCw className={`h-3.5 w-3.5 ${simLoading ? 'animate-spin' : ''}`} />
+                  <span>
+                    {simLoading
+                      ? simPhase === 'correcting'
+                        ? 'جاري التصحيح الذاتي...'
+                        : 'جاري المحاكاة...'
+                      : 'محاكاة + تصحيح ذاتي'}
+                  </span>
+                </button>
+                <button
+                  type="button"
+                  disabled={simLoading}
+                  onClick={handleRunLiveSimulation}
+                  className="inline-flex items-center gap-1.5 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 px-3 py-2 text-xs font-semibold text-slate-900 dark:text-slate-100 hover:bg-slate-50 dark:hover:bg-slate-800 disabled:opacity-60 whitespace-nowrap shrink-0"
+                >
+                  <Play className="h-3.5 w-3.5 text-blue-700 dark:text-blue-400" />
+                  <span>محاكاة سريعة</span>
+                </button>
+                <button
+                  type="button"
+                  disabled={simLoading || compBenchLoading}
+                  onClick={() => void handleRunCompressionBenchmark()}
+                  className="inline-flex items-center gap-1.5 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 px-3 py-2 text-xs font-semibold text-slate-900 dark:text-slate-100 hover:bg-slate-50 dark:hover:bg-slate-800 disabled:opacity-60 whitespace-nowrap shrink-0"
+                >
+                  <BarChart3 className="h-3.5 w-3.5 text-emerald-700 dark:text-emerald-400" />
+                  <span>{compBenchLoading ? 'جاري قياس الضغط...' : 'مقارنة أوضاع الضغط'}</span>
                 </button>
                 <button
                   type="button"
@@ -421,6 +990,98 @@ export function ChatGptLab({
                 </button>
               </div>
             </div>
+            {compBenchRows.length > 0 && (
+              <div className="overflow-x-auto rounded-lg border border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-slate-950 p-3 space-y-2">
+                <p className="text-xs font-bold text-slate-900 dark:text-slate-100">
+                  مقارنة التوكن مقابل جودة الامتثال عبر أوضاع الضغط الثلاثة
+                </p>
+                <table className="w-full text-right text-xs tabular-nums">
+                  <thead className="border-b border-slate-200 dark:border-slate-800 text-slate-600 dark:text-slate-400">
+                    <tr>
+                      <th className="py-1.5 px-2 font-semibold">وضع الضغط</th>
+                      <th className="py-1.5 px-2 font-semibold">توكن الإدخال</th>
+                      <th className="py-1.5 px-2 font-semibold">كلمات الرد</th>
+                      <th className="py-1.5 px-2 font-semibold">درجة الامتثال</th>
+                      <th className="py-1.5 px-2 font-semibold">الزمن</th>
+                    </tr>
+                  </thead>
+                  <tbody className="divide-y divide-slate-200 dark:divide-slate-800">
+                    {compBenchRows.map((row) => (
+                      <tr key={row.mode}>
+                        <td className="py-1.5 px-2 font-semibold text-slate-900 dark:text-slate-100">
+                          {row.labelAr}
+                        </td>
+                        <td className="py-1.5 px-2 text-slate-700 dark:text-slate-300">
+                          ~{row.inputTokens}
+                        </td>
+                        <td className="py-1.5 px-2 text-slate-700 dark:text-slate-300">
+                          {row.outputWords}
+                        </td>
+                        <td className="py-1.5 px-2 font-bold text-emerald-700 dark:text-emerald-400">
+                          {row.readinessScore}/100
+                        </td>
+                        <td className="py-1.5 px-2 text-slate-500 dark:text-slate-400">
+                          {row.durationMs}ms
+                        </td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
+            )}
+
+            {compBenchHistory.length > 0 && (
+              <div className="rounded-lg border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 p-3 space-y-2">
+                <div className="flex items-center justify-between gap-2 text-xs">
+                  <span className="font-bold text-slate-900 dark:text-slate-100">
+                    سجل قياس التوكن مقابل الجودة المحفوظ ({compBenchHistory.length})
+                  </span>
+                  <button
+                    type="button"
+                    onClick={() => setCompBenchHistory([])}
+                    className="text-[11px] font-semibold text-slate-500 hover:text-rose-600 dark:text-slate-400 dark:hover:text-rose-400 whitespace-nowrap shrink-0"
+                  >
+                    مسح السجل
+                  </button>
+                </div>
+                <div className="space-y-1.5 max-h-40 overflow-y-auto">
+                  {compBenchHistory.map((run) => {
+                    const std = run.rows.find((r) => r.mode === 'standard');
+                    const lean = run.rows.find((r) => r.mode === 'ultra-lean');
+                    const savedPct =
+                      std && lean && std.inputTokens > 0
+                        ? Math.round(((std.inputTokens - lean.inputTokens) / std.inputTokens) * 100)
+                        : 0;
+                    return (
+                      <div
+                        key={run.id}
+                        className="flex flex-wrap items-center justify-between gap-2 rounded border border-slate-100 dark:border-slate-800 bg-slate-50 dark:bg-slate-950 px-2.5 py-1.5 text-[11px] tabular-nums"
+                      >
+                        <span className="font-semibold text-slate-800 dark:text-slate-200">
+                          {run.createdAt} · {run.testTitleAr} ({run.skillLabelAr})
+                        </span>
+                        <span className="text-slate-600 dark:text-slate-400">
+                          {run.rows.map((r) => `${r.mode}: ${r.readinessScore}/100 (~${r.inputTokens}t)`).join(' · ')}
+                          {savedPct > 0 ? ` · توفير ${savedPct}%` : ''}
+                        </span>
+                      </div>
+                    );
+                  })}
+                </div>
+              </div>
+            )}
+            {simIterations.length > 1 && (
+              <div className="flex flex-wrap items-center gap-3 rounded-lg border border-emerald-200 dark:border-emerald-900/60 bg-emerald-50/50 dark:bg-emerald-950/30 px-3.5 py-2 text-xs text-emerald-900 dark:text-emerald-200 tabular-nums">
+                <span className="font-semibold">مسار التصحيح الذاتي:</span>
+                <span>
+                  المحاولة 1: {simIterations[0].audit.readinessScore}/100 ({simIterations[0].durationMs}ms)
+                </span>
+                <span aria-hidden="true">→</span>
+                <span className="font-bold">
+                  المحاولة 2 المصلّحة: {simIterations[1].audit.readinessScore}/100 ({simIterations[1].durationMs}ms)
+                </span>
+              </div>
+            )}
 
             <pre
               dir="auto"
@@ -493,7 +1154,16 @@ export function ChatGptLab({
                     : 'يكتشف المخالفات ويولّد رسالة تصحيح فورية أو يضيف قاعدة دائمة للمهارة'}
                 </span>
               </div>
-              <div className="flex items-center gap-2 shrink-0">
+              <div className="flex flex-wrap items-center gap-2 shrink-0">
+                <label className="inline-flex cursor-pointer items-center gap-1.5 rounded-lg border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 px-2.5 py-1.5 text-xs font-medium text-slate-700 dark:text-slate-300 whitespace-nowrap shrink-0">
+                  <input
+                    type="checkbox"
+                    checked={autoHardenOnFail}
+                    onChange={(e) => setAutoHardenOnFail(e.target.checked)}
+                    className="h-3.5 w-3.5 rounded border-slate-300 text-blue-700 focus:ring-blue-700"
+                  />
+                  <span>تقسية تلقائية عند المخالفة</span>
+                </label>
                 <button
                   type="button"
                   onClick={() =>
@@ -509,7 +1179,7 @@ export function ChatGptLab({
                   type="button"
                   onClick={() =>
                     setPastedResponse(
-                      `Diagnosis: CPU Render Thread bottleneck caused by .material.color cloning breaking Dynamic Batching and missing LODs.\nPlan:\n- Replace renderer.material.color with MaterialPropertyBlock\n- Enable GPU Instancing + LOD0-LOD3\n\`\`\`csharp\nprivate static readonly int ColorId = Shader.PropertyToID("_BaseColor");\n_propBlock.SetColor(ColorId, tint);\n_renderer.SetPropertyBlock(_propBlock);\n\`\`\`\nVerification: Open Frame Debugger and Profiler to verify Draw Calls drop below budget.`
+                      `Diagnosis: CPU Render Thread bottleneck caused by .material.color cloning breaking Dynamic Batching and missing LODs.\nPlan:\n- Replace renderer.material.color with MaterialPropertyBlock\n- Enable GPU Instancing + LOD0-LOD3\n\`\`\`csharp\nprivate static readonly int ColorId = Shader.PropertyToID("_BaseColor");\nprivate MaterialPropertyBlock _propBlock;\nvoid Awake() { _propBlock = new MaterialPropertyBlock(); }\nvoid ApplyTint(Color tint) {\n  _propBlock.SetColor(ColorId, tint);\n  _renderer.SetPropertyBlock(_propBlock);\n}\n\`\`\`\nVerification: Open Frame Debugger and Profiler to verify Draw Calls drop below budget.`
                     )
                   }
                   className="rounded-lg border border-emerald-200 dark:border-emerald-900 bg-emerald-50/60 dark:bg-emerald-950/40 px-2.5 py-1.5 text-xs font-medium text-emerald-900 dark:text-emerald-200 hover:bg-emerald-100 dark:hover:bg-emerald-950 whitespace-nowrap shrink-0"

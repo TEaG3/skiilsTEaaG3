@@ -30,6 +30,51 @@ function getAiClient(): GoogleGenAI | null {
   });
 }
 
+const RETRY_DELAYS_MS = [600, 1400];
+
+async function callGeminiWithRetry(
+  ai: GoogleGenAI,
+  systemInstruction: string,
+  userPrompt: string
+) {
+  let lastError: unknown;
+  for (let attempt = 0; attempt <= RETRY_DELAYS_MS.length; attempt++) {
+    try {
+      const timeoutPromise = new Promise<never>((_resolve, reject) => {
+        const timer = setTimeout(() => {
+          reject(Object.assign(new Error('Simulation timed out after 45 seconds.'), { status: 504 }));
+        }, SIMULATION_TIMEOUT_MS);
+        timer.unref();
+      });
+
+      return await Promise.race([
+        ai.models.generateContent({
+          model: MODEL_NAME,
+          contents: userPrompt,
+          config: {
+            systemInstruction,
+          },
+        }),
+        timeoutPromise,
+      ]);
+    } catch (err: unknown) {
+      lastError = err;
+      const status = (err as { status?: number })?.status;
+      const msg = err instanceof Error ? err.message : '';
+      const isTransient =
+        status === 429 ||
+        status === 503 ||
+        /RESOURCE_EXHAUSTED|UNAVAILABLE|temporarily/i.test(msg);
+
+      if (!isTransient || attempt === RETRY_DELAYS_MS.length) {
+        throw err;
+      }
+      await new Promise((resolve) => setTimeout(resolve, RETRY_DELAYS_MS[attempt]));
+    }
+  }
+  throw lastError;
+}
+
 async function startServer() {
   const app = express();
   app.use(express.json({ limit: '1mb' }));
@@ -46,10 +91,13 @@ async function startServer() {
   });
 
   app.post('/api/simulate-skill', async (req, res) => {
-    const body = req.body as { systemInstruction?: unknown; userPrompt?: unknown } | undefined;
+    const body = req.body as
+      | { systemInstruction?: unknown; userPrompt?: unknown; mode?: unknown }
+      | undefined;
     const systemInstruction =
       typeof body?.systemInstruction === 'string' ? body.systemInstruction.trim() : '';
     const userPrompt = typeof body?.userPrompt === 'string' ? body.userPrompt.trim() : '';
+    const mode = body?.mode === 'correct' ? 'correct' : 'execute';
 
     if (!systemInstruction || !userPrompt) {
       res.status(400).json({
@@ -75,27 +123,11 @@ async function startServer() {
     }
 
     try {
-      const timeoutPromise = new Promise<never>((_resolve, reject) => {
-        const timer = setTimeout(() => {
-          reject(Object.assign(new Error('Simulation timed out after 45 seconds.'), { status: 504 }));
-        }, SIMULATION_TIMEOUT_MS);
-        timer.unref();
-      });
-
-      const response = await Promise.race([
-        ai.models.generateContent({
-          model: MODEL_NAME,
-          contents: userPrompt,
-          config: {
-            systemInstruction,
-          },
-        }),
-        timeoutPromise,
-      ]);
-
+      const response = await callGeminiWithRetry(ai, systemInstruction, userPrompt);
       const text = response.text ?? '';
       res.json({
         model: MODEL_NAME,
+        mode,
         text,
       });
     } catch (err: unknown) {
