@@ -18,7 +18,15 @@ import {
   estimateTokenSavingsPct,
 } from '../utils/skillCompiler';
 
-export type ActiveTab = 'library' | 'tasks' | 'config' | 'export' | 'lab';
+export type ActiveTab =
+  | 'library'
+  | 'tasks'
+  | 'config'
+  | 'export'
+  | 'lab'
+  | 'routing'
+  | 'models'
+  | 'playground';
 export type ConfigSubView = 'settings' | 'rules' | 'algorithms' | 'calculator';
 export type ThemeMode = 'light' | 'dark';
 
@@ -139,10 +147,63 @@ function sanitizePerSkillHardening(raw: unknown): Record<string, string[]> {
   return result;
 }
 
+export function suggestBestModel(taskText: string): string {
+  const lower = taskText.toLowerCase();
+  if (
+    lower.includes('code') ||
+    lower.includes('refactor') ||
+    lower.includes('script') ||
+    lower.includes('class') ||
+    lower.includes('architecture') ||
+    lower.includes('clean') ||
+    lower.includes('bug')
+  ) {
+    return 'claude-sonnet-5'; // Best for code and reasoning
+  }
+  if (
+    lower.includes('multimodal') ||
+    lower.includes('video') ||
+    lower.includes('audio') ||
+    lower.includes('image') ||
+    lower.includes('context') ||
+    lower.includes('massive') ||
+    lower.includes('asset') ||
+    lower.includes('render')
+  ) {
+    return 'gemini-3-pro'; // Best for massive context and multimodal
+  }
+  if (
+    lower.includes('agent') ||
+    lower.includes('autonomous') ||
+    lower.includes('tool') ||
+    lower.includes('workflow') ||
+    lower.includes('automate') ||
+    lower.includes('computer')
+  ) {
+    return 'gpt-astra-6'; // Best for agents and computer use
+  }
+  if (
+    lower.includes('math') ||
+    lower.includes('physics') ||
+    lower.includes('alloc') ||
+    lower.includes('algorithm') ||
+    lower.includes('perf') ||
+    lower.includes('optimiz') ||
+    lower.includes('memory')
+  ) {
+    return 'deepseek-v4-pro'; // Best for math, performance and zero-alloc logic
+  }
+  if (lower.includes('fast') || lower.includes('quick') || lower.includes('chat') || lower.includes('light')) {
+    return 'gemini-38-flash'; // Best for speed and low cost
+  }
+  return 'gpt-56-sol'; // Default frontier flagship
+}
+
 export function useSkillWorkspace() {
   const [activeTab, setActiveTab] = useState<ActiveTab>('library');
   const [configSubView, setConfigSubView] = useState<ConfigSubView>('settings');
   const [handoffPayload, setHandoffPayload] = useState<TaskHandoffPayload | null>(null);
+  const [selectedModel, setSelectedModel] = useState<string>('gpt-astra-6');
 
   const [theme, setTheme] = useState<ThemeMode>(() => {
     try {
@@ -315,8 +376,29 @@ export function useSkillWorkspace() {
     setConfig(DEFAULT_SKILL_CONFIG);
   }, []);
 
+  const autoSelectModel = useCallback((taskText: string) => {
+    const best = suggestBestModel(taskText);
+    setSelectedModel(best);
+    return best;
+  }, []);
+
   const handoffToTasks = useCallback((payload: Omit<TaskHandoffPayload, 'id'>) => {
-    setHandoffPayload({ ...payload, id: Date.now() });
+    const bestModel = suggestBestModel(payload.contextText ?? '');
+    setSelectedModel(bestModel);
+
+    const modelInstructions =
+      bestModel === 'gpt-astra-6'
+        ? '\n[SMART_MODEL_ROUTER: GPT-6 Astra — Max Agentic Reasoning & Computer Use (Auto-Selected for Agentic Workflow)]'
+        : bestModel === 'claude-sonnet-5'
+          ? '\n[SMART_MODEL_ROUTER: Claude Sonnet 5 — Maximum Code Cleanliness & Natural Inference (Auto-Selected for Code & Architecture)]'
+          : bestModel === 'gemini-3-pro'
+            ? '\n[SMART_MODEL_ROUTER: Gemini 3 Pro — Massive Context Multimodal Ingestion (Auto-Selected for Asset & Context Task)]'
+            : bestModel === 'deepseek-v4-pro'
+              ? '\n[SMART_MODEL_ROUTER: DeepSeek V4 Pro — Open-Weight High-Performance Math & Logic (Auto-Selected for Math/Performance Task)]'
+              : `\n[SMART_MODEL_ROUTER: Auto-Selected Frontier Model ${bestModel} for Cost/Token Optimization]`;
+
+    const enhancedContext = (payload.contextText ?? '') + modelInstructions;
+    setHandoffPayload({ ...payload, contextText: enhancedContext, id: Date.now() });
     setActiveTab('tasks');
   }, []);
 
@@ -349,5 +431,8 @@ export function useSkillWorkspace() {
     handoffPayload,
     handoffToTasks,
     handoffToLab,
+    selectedModel,
+    setSelectedModel,
+    autoSelectModel,
   };
 }

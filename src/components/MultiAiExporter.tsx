@@ -14,158 +14,45 @@ import {
   compileSkillForTarget,
   estimateTokenCount,
   estimateTokenSavingsPct,
+  EXPORT_TARGETS,
 } from '../utils/skillCompiler';
 
 interface MultiAiExporterProps {
   config: SkillConfig;
   allSkills: StandaloneSkill[];
+  selectedModel: string;
+  onSelectModel: (model: string) => void;
   onStartChatGptLab: () => void;
 }
 
-const EXPORT_TARGETS: {
-  id: ExportTargetId;
-  label: string;
-  platformHint: string;
-  installStepsAr: string[];
-}[] = [
-  {
-    id: 'chatgpt-direct',
-    label: 'ChatGPT (لصق فوري في أي محادثة)',
-    platformHint: 'أسرع طريقة لبدء الفحص الآن',
-    installStepsAr: [
-      'اضغط "نسخ النص" ثم افتح محادثة جديدة في ChatGPT.',
-      'الصق النص وأرسله — سيرد ChatGPT بتأكيد تفعيل المهارة فوراً.',
-      'انتقل بعدها إلى تبويب "فحص ChatGPT" وجرّب اختبارات الضغط الـ 10.',
-    ],
-  },
-  {
-    id: 'chatgpt-custom-instructions',
-    label: 'ChatGPT Custom Instructions (دائم لكل المحادثات)',
-    platformHint: 'صندوقين بحد أقصى 1500 حرف لكل صندوق',
-    installStepsAr: [
-      'في ChatGPT افتح Settings ← Personalization ← Custom Instructions.',
-      'انسخ الصندوق الأول في "What would you like ChatGPT to know about you?".',
-      'انسخ الصندوق الثاني في "How would you like ChatGPT to respond?" واحفظ.',
-    ],
-  },
-  {
-    id: 'chatgpt-custom-gpt',
-    label: 'ChatGPT Custom GPT / Projects',
-    platformHint: 'نسخة كاملة بحد أقصى 8000 حرف',
-    installStepsAr: [
-      'افتح Explore GPTs ← Create ← Configure أو أنشئ ChatGPT Project جديد.',
-      'الصق المحتوى بالكامل في خانة Instructions.',
-    ],
-  },
-  {
-    id: 'agents-md',
-    label: 'AGENTS.md (موجه المهارات الذكي لـ Codex / Cursor / Agents)',
-    platformHint: 'يوجه الوكيل للمهارة المتخصصة تلقائياً لتوفير التوكنات',
-    installStepsAr: [
-      'ضع AGENTS.md في جذر المشروع مع مجلد skills/ لتفعيل التوجيه التلقائي للمهارات.',
-    ],
-  },
-  {
-    id: 'universal-skill-md',
-    label: 'ملف SKILL.md القياسي (كل الوكلاء و Gemini Gems)',
-    platformHint: 'متوافق مع Gemini و OpenAI Codex و Cline و Antigravity',
-    installStepsAr: [
-      'حمّل ملف SKILL.md وضعه داخل مجلد المهارات في أداة البرمجة أو الصقه في Gemini Gems.',
-    ],
-  },
-  {
-    id: 'claude-md',
-    label: 'Claude (CLAUDE.md / Claude Projects)',
-    platformHint: 'مهيأ بوسوم XML لـ Claude Code و Claude Projects',
-    installStepsAr: [
-      'ضع الملف في جذر مشروع لعبتك باسم CLAUDE.md أو الصقه في Project Instructions في Claude.',
-    ],
-  },
-  {
-    id: 'cursor-rules',
-    label: 'Cursor (.cursorrules + .cursor/rules/*.mdc)',
-    platformHint: 'يُقرأ تلقائياً في كل تعديل داخل Cursor',
-    installStepsAr: [
-      'حمّل الملف باسم .cursorrules وضعه في المجلد الرئيسي لمشروع اللعبة.',
-    ],
-  },
-  {
-    id: 'windsurf-rules',
-    label: 'Windsurf (.windsurfrules)',
-    platformHint: 'متوافق مع Windsurf Cascade',
-    installStepsAr: [
-      'ضع الملف باسم .windsurfrules في المجلد الرئيسي لمشروعك.',
-    ],
-  },
-  {
-    id: 'gemini-md',
-    label: 'Gemini (GEMINI.md / Gemini Gems)',
-    platformHint: 'جاهز لـ Gemini CLI و Gemini Gems',
-    installStepsAr: [
-      'احفظ الملف باسم GEMINI.md في جذر المشروع أو الصق محتواه في تعليمات Gem.',
-    ],
-  },
-  {
-    id: 'copilot-instructions',
-    label: 'GitHub Copilot (.github/copilot-instructions.md)',
-    platformHint: 'تعليمات تلقائية لـ Copilot Chat و Edits في VS Code / Rider',
-    installStepsAr: [
-      'احفظ الملف داخل المسار .github/copilot-instructions.md في مستودع لعبتك.',
-    ],
-  },
-  {
-    id: 'clinerules',
-    label: 'Cline / Roo Code (.clinerules)',
-    platformHint: 'قواعد وكيل التحرير المستقل في VS Code',
-    installStepsAr: [
-      'احفظ الملف باسم .clinerules في المجلد الرئيسي للمشروع.',
-    ],
-  },
-  {
-    id: 'aider-conventions',
-    label: 'Aider CLI (CONVENTIONS.md)',
-    platformHint: 'يعمل مع Claude و GPT و DeepSeek و Qwen و Ollama',
-    installStepsAr: [
-      'ضع CONVENTIONS.md مع .aider.conf.yml في جذر المشروع وسيقرؤه Aider تلقائياً.',
-    ],
-  },
-  {
-    id: 'continue-rules',
-    label: 'Continue.dev (.continue/rules/*.md)',
-    platformHint: 'قواعد دائمة التفعيل في VS Code و JetBrains',
-    installStepsAr: [
-      'احفظ الملف في المسار .continue/rules/gamedev-architect.md داخل المشروع.',
-    ],
-  },
-  {
-    id: 'junie-guidelines',
-    label: 'JetBrains Junie / Rider AI (.junie/guidelines.md)',
-    platformHint: 'موجه لـ Rider (Unity C# / Unreal C++) وبيئات JetBrains',
-    installStepsAr: [
-      'احفظ الملف في المسار .junie/guidelines.md في المجلد الرئيسي للمشروع.',
-    ],
-  },
-  {
-    id: 'reasoning-o-system',
-    label: 'نماذج التفكير (o3 / o4 / DeepSeek R1)',
-    platformHint: 'قيود صلبة وعقد مخرجات دون حشو يشتت سلاسل التفكير',
-    installStepsAr: [
-      'الصق النص في System Prompt عند استخدام OpenAI o3/o4 أو DeepSeek R1 أو Thinking.',
-    ],
-  },
-  {
-    id: 'compact-local-system',
-    label: 'النماذج المحلية والخفيفة (Ollama / Qwen / Llama)',
-    platformHint: 'صيغة مضغوطة (~500–950 توكن) توفر حتى ~70% من السياق',
-    installStepsAr: [
-      'الصق النص في System Prompt لـ Ollama أو LM Studio أو Flash-Lite للحفاظ على السياق.',
-    ],
-  },
+const FRONTIER_MODELS_FOR_EXPORT = [
+  { id: 'gpt-astra-6', name: '1. GPT-6 Astra (Agents & Computer Use)' },
+  { id: 'claude-sonnet-5', name: '2. Claude Sonnet 5 (Reasoning & Code)' },
+  { id: 'gemini-3-pro', name: '3. Gemini 3 Pro (Multimodal & Massive Context)' },
+  { id: 'gpt-56-sol', name: '4. GPT-5.6 Sol (Frontier Flagship)' },
+  { id: 'grok-45', name: '5. Grok 4.5 (Best Value Frontier)' },
+  { id: 'deepseek-v4-pro', name: '6. DeepSeek V4 Pro (Open-Weight Logic)' },
+  { id: 'gpt-56-Luna', name: '7. GPT-5.6 Luna (Cheapest Frontier)' },
+  { id: 'claude-haiku-45', name: '8. Claude Haiku 4.5 (Economy Anthropic)' },
+  { id: 'gemini-35-flash', name: '9. Gemini 3.5 Flash (Fast & Lean)' },
+  { id: 'gpt-image-flare', name: '10. GPT Image 2.5 Flare (Image & Vision)' },
+  { id: 'nano-banana-pro', name: '11. Nano Banana Pro (Image Alternative)' },
+  { id: 'deepseek-v4-flash', name: '12. DeepSeek V4 Flash (High-Volume Cheap)' },
+  { id: 'claude-sonnet-46', name: '13. Claude Sonnet 4.6 (Stable & Proven)' },
+  { id: 'grok-4-fast', name: '14. Grok 4 Fast (Ultra-Fast)' },
+  { id: 'gemini-31-flash-lite', name: '15. Gemini 3.1 Flash Lite (Cheapest Gemini)' },
+  { id: 'claude-fable-51', name: '16. Claude Fable 5.1 (Advanced Reasoning)' },
+  { id: 'claude-opus-5', name: '17. Claude Opus 5 (Flagship Writing & Code)' },
+  { id: 'gemini-31-pro', name: '18. Gemini 3.1 Pro (Benchmark Leader)' },
+  { id: 'grok-46', name: '19. Grok 4.6 (Affordable Flagship)' },
+  { id: 'gemini-38-flash', name: '20. Gemini 3.8 Flash (Latest Fast)' },
 ];
 
 export function MultiAiExporter({
   config,
   allSkills,
+  selectedModel,
+  onSelectModel,
   onStartChatGptLab,
 }: MultiAiExporterProps) {
   const [activeTarget, setActiveTarget] = useState<ExportTargetId>('chatgpt-direct');
@@ -191,10 +78,34 @@ export function MultiAiExporter({
     [packageReport, inspectedEntry]
   );
 
-  const compiled = useMemo(
+  const compiledBase = useMemo(
     () => compileSkillForTarget(config, activeTarget, allSkills),
     [config, activeTarget, allSkills]
   );
+
+  const modelHeaderNotice = useMemo(() => {
+    return [
+      `=== TARGET MODEL INJECTION: ${selectedModel.toUpperCase()} ===`,
+      selectedModel.includes('astra') || selectedModel.includes('sol')
+        ? 'INSTRUCTION: Enforce strict agentic tool-use, autonomous file patching, and zero-fluff diagnostics.'
+        : selectedModel.includes('sonnet') || selectedModel.includes('opus') || selectedModel.includes('fable')
+          ? 'INSTRUCTION: Enforce maximum code readability, functional decoupling, and rigorous semantic analysis.'
+          : selectedModel.includes('gemini')
+            ? 'INSTRUCTION: Leverage full multimodal context window, spatial hierarchy, and structured handoff state.'
+            : selectedModel.includes('deepseek')
+              ? 'INSTRUCTION: Execute rigorous mathematical performance reasoning and zero-allocation math optimization.'
+              : 'INSTRUCTION: Maintain strict zero-waste protocol, diff-first patching, and budget verification.',
+      `---`,
+      ``,
+    ].join('\n');
+  }, [selectedModel]);
+
+  const compiled = useMemo(() => {
+    return {
+      ...compiledBase,
+      content: modelHeaderNotice + compiledBase.content,
+    };
+  }, [compiledBase, modelHeaderNotice]);
 
   const targetMeta = EXPORT_TARGETS.find((t) => t.id === activeTarget)!;
   const tokenCount = estimateTokenCount(
@@ -284,7 +195,7 @@ export function MultiAiExporter({
                   {target.label}
                 </span>
                 <span className="mt-1 text-xs text-slate-500 dark:text-slate-400">
-                  {target.platformHint}
+                  {target.description}
                 </span>
               </button>
             );

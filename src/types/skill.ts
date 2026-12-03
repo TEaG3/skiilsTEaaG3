@@ -16,7 +16,31 @@ export type ModelProfileId =
   | 'universal'
   | 'reasoning'
   | 'compact-local'
-  | 'coding-ide';
+  | 'coding-ide'
+  | 'gpt-astra-6'
+  | 'claude-sonnet-5'
+  | 'gemini-3-pro'
+  | 'gpt-56-sol'
+  | 'grok-45'
+  | 'deepseek-v4-pro'
+  | 'claude-haiku-45'
+  | 'gemini-35-flash'
+  | 'gpt-image-flare'
+  | 'nano-banana-pro'
+  | 'deepseek-v4-flash'
+  | 'claude-sonnet-46'
+  | 'grok-4-fast'
+  | 'gemini-31-flash-lite'
+  | 'claude-fable-51'
+  | 'claude-opus-5'
+  | 'gemini-31-pro'
+  | 'grok-46'
+  | 'gemini-38-flash'
+  | 'openai-frontier'
+  | 'anthropic-frontier'
+  | 'deepseek-frontier'
+  | 'llama-meta'
+  | 'qwen-alibaba';
 
 export type TokenCompressionMode = 'standard' | 'compact' | 'ultra-lean';
 

@@ -1,9 +1,12 @@
 import {
   BookOpen,
   Check,
+  Compass,
   Copy,
+  Cpu,
   FileCode2,
   FlaskConical,
+  Gamepad2,
   Moon,
   SlidersHorizontal,
   Sun,
@@ -11,7 +14,10 @@ import {
 } from 'lucide-react';
 import { useState } from 'react';
 import { AlgorithmsCompatibilityView } from './components/AlgorithmsCompatibilityView';
+import { AiRoutingIntelligence } from './components/AiRoutingIntelligence';
 import { ChatGptLab } from './components/ChatGptLab';
+import { InteractiveGamePlayground } from './components/InteractiveGamePlayground';
+import { ModelsAndToolsDashboard } from './components/ModelsAndToolsDashboard';
 import { MultiAiExporter } from './components/MultiAiExporter';
 import { RenderBudgetCalculator } from './components/RenderBudgetCalculator';
 import { RulebookInspector } from './components/RulebookInspector';
@@ -23,11 +29,14 @@ import { type ActiveTab, useSkillWorkspace } from './hooks/useSkillWorkspace';
 import { copyTextToClipboard } from './utils/fileActions';
 
 const NAV_ITEMS: { id: ActiveTab; label: string; icon: typeof SlidersHorizontal }[] = [
+  { id: 'playground', label: 'صانع الألعاب والعوالم', icon: Gamepad2 },
   { id: 'library', label: 'مكتبة المهارات', icon: BookOpen },
   { id: 'tasks', label: 'منشئ المهام', icon: Wand2 },
+  { id: 'routing', label: 'ذكاء التوجيه', icon: Compass },
+  { id: 'models', label: 'النماذج والتثبيت', icon: Cpu },
   { id: 'config', label: 'تخصيص والقواعد', icon: SlidersHorizontal },
   { id: 'export', label: 'التصدير والـ ZIP', icon: FileCode2 },
-  { id: 'lab', label: 'فحص ChatGPT', icon: FlaskConical },
+  { id: 'lab', label: 'فحص وتدقيق النماذج', icon: FlaskConical },
 ];
 
 export default function App() {
@@ -54,6 +63,8 @@ export default function App() {
     handoffPayload,
     handoffToTasks,
     handoffToLab,
+    selectedModel,
+    setSelectedModel,
   } = useSkillWorkspace();
 
   const [copiedQuick, setCopiedQuick] = useState(false);
@@ -348,10 +359,38 @@ export default function App() {
             </div>
           )}
 
+          {activeTab === 'playground' && (
+            <InteractiveGamePlayground
+              config={config}
+              onNavigateToTasks={() => setActiveTab('tasks')}
+            />
+          )}
+
+          {activeTab === 'routing' && (
+            <AiRoutingIntelligence
+              config={config}
+              allSkills={allSkills}
+              selectedModel={selectedModel}
+              onSelectModel={setSelectedModel}
+              onHandoffToTasks={handoffToTasks}
+            />
+          )}
+
+          {activeTab === 'models' && (
+            <ModelsAndToolsDashboard
+              config={config}
+              allSkills={allSkills}
+              selectedModel={selectedModel}
+              onSelectModel={setSelectedModel}
+            />
+          )}
+
           {activeTab === 'export' && (
             <MultiAiExporter
               config={config}
               allSkills={allSkills}
+              selectedModel={selectedModel}
+              onSelectModel={setSelectedModel}
               onStartChatGptLab={() => setActiveTab('lab')}
             />
           )}
@@ -365,6 +404,8 @@ export default function App() {
               onUpdateConfig={(patch) => setConfig((prev) => ({ ...prev, ...patch }))}
               onHandoffToTasks={handoffToTasks}
               onGoToExport={() => setActiveTab('export')}
+              selectedModel={selectedModel}
+              onSelectModel={setSelectedModel}
             />
           )}
         </main>

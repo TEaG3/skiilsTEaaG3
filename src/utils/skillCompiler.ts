@@ -186,22 +186,33 @@ function compileCoreBodyUltraLean(config: SkillConfig): string {
 function compileCoreBodyReasoning(config: SkillConfig): string {
   const activeModules = SKILL_MODULES.filter((m) => config.enabledModuleIds.includes(m.id));
   const frameBudget = getFrameBudgetMs(config.targetFps);
+  const isGpt = config.modelProfile.includes('gpt') || config.modelProfile === 'openai-frontier';
+  const isClaude = config.modelProfile.includes('claude') || config.modelProfile === 'anthropic-frontier';
+  const isGemini = config.modelProfile.includes('gemini');
+  const isDeepSeek = config.modelProfile.includes('deepseek');
+  const modelName = isGpt
+    ? 'GPT-6 Astra / Sol Frontier'
+    : isClaude
+      ? 'Claude Sonnet 5 / Fable 5.1 / Opus 5'
+      : isGemini
+        ? 'Gemini 3 Pro / 3.8 Flash'
+        : isDeepSeek
+          ? 'DeepSeek V4 Pro / Flash'
+          : 'Frontier Reasoning Engine';
 
-  // Reasoning models (o3/o4, DeepSeek R1, Thinking models) degrade on narrative examples;
-  // give pure hard constraints and output schema only.
   const constraints = activeModules.flatMap((mod) =>
     mod.rules.map((r) => `- ${r.titleEn}: ${compressDirective(r.directiveEn)}`)
   );
 
   const lines = [
-    `## Hard Constraints (${ENGINE_LABELS[config.engine]})`,
-    `- Budget: ${config.platform.toUpperCase()} | ${config.targetFps} FPS (${frameBudget}) | Max ${config.drawCallBudget} Draw Calls`,
-    `- Output Contract: Start line 1 with "Diagnosis:". Follow with Plan (<=3 bullets) -> ${config.diffFirstOnly ? 'Diff-First patch only (no unchanged lines)' : 'Clean modular code'} -> Verification command.`,
-    `- Prohibited: Greetings, invented engine APIs, O(N^2) frame loops, Find/GetComponent/LINQ/heap allocs in Update/Tick, silent catch, shader branching.`,
+    `## Optimized Protocol for ${modelName} (${ENGINE_LABELS[config.engine]})`,
+    `- Target Budget: ${config.platform.toUpperCase()} | ${config.targetFps} FPS (${frameBudget}) | Max ${config.drawCallBudget} Draw Calls`,
+    `- Output Rules: Fast start line 1 with "Diagnosis:". Plan (<=3 bullets) -> ${config.diffFirstOnly ? 'Diff-First patch (changed lines only)' : 'Clean modular code'} -> Verification metric.`,
+    `- Guardrails: No greetings, no fabricated APIs, zero O(N^2) loops, zero Find/GetComponent/LINQ/heap allocations in per-frame ticks.`,
     ...(config.includeEngineConventions ? ENGINE_SPECIFIC_RULES[config.engine].map((r) => `- ${r}`) : []),
     ``,
-    `## Domain Invariants`,
-    ...constraints.slice(0, 18),
+    `## Invariants`,
+    ...constraints.slice(0, 16),
     ``,
     `## Algorithms: ${GAMEDEV_ALGORITHMS.map((a) => `${a.nameEn} (${a.complexityAfter})`).join(' | ')}`,
   ];
@@ -945,3 +956,167 @@ export function compileAllSkillsBundle(
     sections.join('\n\n================================================================================\n\n'),
   ].join('\n');
 }
+
+export interface ExportTargetOption {
+  id: ExportTargetId;
+  label: string;
+  filename: string;
+  description: string;
+  installStepsAr: string[];
+}
+
+export const EXPORT_TARGETS: ExportTargetOption[] = [
+  {
+    id: 'chatgpt-direct',
+    label: 'ChatGPT Direct Prompt',
+    filename: 'chatgpt-prompt.txt',
+    description: 'Optimized system prompt for direct pasting into ChatGPT custom instructions or chat.',
+    installStepsAr: [
+      'انقر على زر "نسخ النص" أدناه.',
+      'الصق النص مباشرة في نافذة دردشة ChatGPT الجديدة لتبدأ العمل فوراً كخبير هندسة ألعاب.',
+    ],
+  },
+  {
+    id: 'chatgpt-custom-instructions',
+    label: 'ChatGPT Custom Instructions',
+    filename: 'custom-instructions.txt',
+    description: 'About you / How you want ChatGPT to respond.',
+    installStepsAr: [
+      'انقر على صورة حسابك في ChatGPT ثم اختر "Customize ChatGPT" (تخصيص ChatGPT).',
+      'انسخ الصندوق الأول والصقّه في قسم "What would you like ChatGPT to know about you?".',
+      'انسخ الصندوق الثاني والصقّه في قسم "How would you like ChatGPT to respond?".',
+    ],
+  },
+  {
+    id: 'chatgpt-custom-gpt',
+    label: 'Custom GPT Knowledge File',
+    filename: 'instructions.md',
+    description: 'Full system instructions file for configuring a custom GPT.',
+    installStepsAr: [
+      'أنشئ Custom GPT جديد من إعدادات ChatGPT.',
+      'ارفع هذا الملف في قسم "Knowledge" أو انسخه في صندوق "Instructions".',
+    ],
+  },
+  {
+    id: 'agents-md',
+    label: 'AGENTS.md / Cursor / Windsurf',
+    filename: 'AGENTS.md',
+    description: 'Multi-agent system instruction file.',
+    installStepsAr: [
+      'احفظ الملف باسم AGENTS.md في المجلد الجذر لمشروع الألعاب الخاص بك.',
+      'سيتعرف مساعد الذكاء الاصطناعي (مثل Cursor أو Windsurf) على القواعد تلقائياً.',
+    ],
+  },
+  {
+    id: 'universal-skill-md',
+    label: 'SKILL.md (Standard)',
+    filename: 'SKILL.md',
+    description: 'Standard AI skill file with YAML frontmatter.',
+    installStepsAr: [
+      'احفظ الملف في المجلد `.agents/skills/gamedev-architect/SKILL.md`.',
+      'يمكن استدعاؤه كمهارة موحدة عبر بروتوكول السياق النموذجي (MCP).',
+    ],
+  },
+  {
+    id: 'claude-md',
+    label: 'CLAUDE.md (Anthropic)',
+    filename: 'CLAUDE.md',
+    description: 'Claude project instruction file.',
+    installStepsAr: [
+      'احفظ الملف باسم CLAUDE.md في المجلد الجذر لمشروعك لتوجيه Claude Sonnet بدقة فائقة.',
+    ],
+  },
+  {
+    id: 'cursor-rules',
+    label: '.cursor/rules/gamedev.mdc',
+    filename: '.cursor/rules/gamedev.mdc',
+    description: 'Cursor AI rule file with glob pattern matching.',
+    installStepsAr: [
+      'أنشئ مجلد `.cursor/rules/` في مشروعك.',
+      'احفظ الملف باسم `gamedev.mdc` داخله مع تفعيل النمط المستهدف.',
+    ],
+  },
+  {
+    id: 'windsurf-rules',
+    label: '.windsurfrules',
+    filename: '.windsurfrules',
+    description: 'Windsurf IDE rule file.',
+    installStepsAr: [
+      'احفظ الملف باسم `.windsurfrules` في المجلد الجذر لمشروعك.',
+    ],
+  },
+  {
+    id: 'gemini-md',
+    label: 'GEMINI.md (Google)',
+    filename: 'GEMINI.md',
+    description: 'Google Gemini developer instruction file.',
+    installStepsAr: [
+      'احفظ الملف باسم GEMINI.md في الجذر للاستفادة من نافذة السياق الضخمة لـ Gemini.',
+    ],
+  },
+  {
+    id: 'copilot-instructions',
+    label: 'GitHub Copilot Instructions',
+    filename: 'copilot-instructions.md',
+    description: 'GitHub Copilot workspace instructions.',
+    installStepsAr: [
+      'احفظ الملف في `.github/copilot-instructions.md` لتوجيه مساعد GitHub Copilot.',
+    ],
+  },
+  {
+    id: 'clinerules',
+    label: '.clinerules',
+    filename: '.clinerules',
+    description: 'Cline / Roo Code assistant rules.',
+    installStepsAr: [
+      'احفظ الملف باسم `.clinerules` في الجذر.',
+    ],
+  },
+  {
+    id: 'aider-conventions',
+    label: '.aider.conventions.md',
+    filename: '.aider.conventions.md',
+    description: 'Aider coding assistant convention file.',
+    installStepsAr: [
+      'احفظ الملف باسم `.aider.conventions.md` في المجلد الجذر.',
+    ],
+  },
+  {
+    id: 'continue-rules',
+    label: 'continue.config.json / rules',
+    filename: 'rules.md',
+    description: 'Continue.dev extension rules.',
+    installStepsAr: [
+      'استخدم هذا الملف مع إضافة Continue.dev في بيئة التطوير.',
+    ],
+  },
+  {
+    id: 'junie-guidelines',
+    label: 'Junie AI Guidelines',
+    filename: 'junie-guidelines.md',
+    description: 'Junie agent guidelines.',
+    installStepsAr: [
+      'احفظ الملف لتوجيه وكيل Junie.',
+    ],
+  },
+  {
+    id: 'reasoning-o-system',
+    label: 'Reasoning o3/R1 System Prompt',
+    filename: 'reasoning-prompt.txt',
+    description: 'Ultra-concise constraint-driven prompt for reasoning models.',
+    installStepsAr: [
+      'انسخ هذا الموجه البنيوي لنماذج التفكير العميقة (مثل o3 و DeepSeek-R1).',
+    ],
+  },
+  {
+    id: 'compact-local-system',
+    label: 'Local / Flash Micro-DSL',
+    filename: 'micro-dsl.txt',
+    description: 'Token-optimized micro-DSL prompt for local or fast flash models.',
+    installStepsAr: [
+      'انسخ هذا الموجه المضغوط (Micro-DSL) للنماذج السريعة ذات الرموز المحدودة.',
+    ],
+  },
+];
+
+

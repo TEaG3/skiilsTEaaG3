@@ -16,6 +16,7 @@ import {
 } from 'lucide-react';
 import { useEffect, useMemo, useState } from 'react';
 import { CHATGPT_BENCHMARKS } from '../data/chatgptBenchmarks';
+import { FRONTIER_MODELS } from '../data/frontierModels';
 import type {
   BenchmarkTest,
   EngineTarget,
@@ -27,6 +28,7 @@ import type {
 } from '../types/skill';
 import { copyTextToClipboard } from '../utils/fileActions';
 import { auditChatGPTResponse } from '../utils/responseAuditor';
+import { ProfilerSandbox } from './ProfilerSandbox';
 import {
   compileSkillForTarget,
   compileStandaloneSkill,
@@ -46,6 +48,8 @@ interface ChatGptLabProps {
   onUpdateConfig: (patch: Partial<SkillConfig>) => void;
   onHandoffToTasks: (payload: Omit<TaskHandoffPayload, 'id'>) => void;
   onGoToExport: () => void;
+  selectedModel?: string;
+  onSelectModel?: (model: string) => void;
 }
 
 interface CompressionBenchmarkRow {
@@ -144,6 +148,8 @@ export function ChatGptLab({
   onUpdateConfig,
   onHandoffToTasks,
   onGoToExport,
+  selectedModel = 'gpt-astra-6',
+  onSelectModel,
 }: ChatGptLabProps) {
   const [selectedTestId, setSelectedTestId] = useState(CHATGPT_BENCHMARKS[0].id);
   const [selectedSkillId, setSelectedSkillId] = useState<string>('master');
@@ -655,24 +661,43 @@ export function ChatGptLab({
     <div className="space-y-6">
       <div className="flex flex-col gap-4 border-b border-slate-200 dark:border-slate-800 pb-6 md:flex-row md:items-end md:justify-between">
         <div className="space-y-1.5">
-          <p className="text-xs font-medium text-slate-500 dark:text-slate-400">
-            مختبر التحقق والمحاكي الحي · 10 اختبارات ضغط حقيقية
-          </p>
+          <div className="flex items-center gap-2">
+            <span className="rounded-md bg-blue-100 dark:bg-blue-950 text-blue-700 dark:text-blue-300 px-2 py-0.5 text-xs font-semibold">
+              شامل لجميع النماذج الـ 20
+            </span>
+            <p className="text-xs font-medium text-slate-500 dark:text-slate-400">
+              مختبر الفحص والتدقيق الحي لجميع النماذج (Claude, GPT, Gemini, DeepSeek, Grok)
+            </p>
+          </div>
           <h1 className="text-2xl font-bold tracking-tight text-slate-900 dark:text-slate-100">
-            فحص ChatGPT والمحاكي الحي للمهارة
+            فحص وتدقيق النماذج (Universal Frontier AI Lab)
           </h1>
           <p className="text-sm text-slate-600 dark:text-slate-300">
-            شغّل محاكاة حية للمهارة مباشرة داخل التطبيق لفحص التزامها فوراً، أو انسخ الاختبارات
-            لـ ChatGPT ثم الصق الرد هنا لتحليله وترقية القواعد تلقائياً.
+            شغّل محاكاة حية أو انسخ الاختبار لأي نموذج (Claude Sonnet, Gemini Pro, DeepSeek V4, GPT, Grok) لفحص التزام الكود بقواعد Zero-Alloc، والتعديل الموضعي (Diff-First)، ومنع الهلوسات البرمجية.
           </p>
         </div>
 
         <div className="flex flex-wrap items-center gap-3 shrink-0">
+          {/* Model Selector */}
+          <select
+            aria-label="النموذج المستهدف للاختبار"
+            value={selectedModel}
+            onChange={(e) => onSelectModel?.(e.target.value)}
+            className="max-w-[240px] rounded-lg border border-blue-300 dark:border-blue-700 bg-blue-50/50 dark:bg-blue-950/30 px-3 py-2 text-xs font-semibold text-blue-700 dark:text-blue-300 focus:border-blue-700 dark:focus:border-blue-500 focus:outline-none"
+          >
+            {FRONTIER_MODELS.map((m) => (
+              <option key={m.id} value={m.id}>
+                {m.name}
+              </option>
+            ))}
+          </select>
+
+          {/* Skill Selector */}
           <select
             aria-label="المهارة المستخدمة في الاختبار"
             value={selectedSkillId}
             onChange={(e) => setSelectedSkillId(e.target.value)}
-            className="max-w-[280px] rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 px-3 py-2 text-xs font-semibold text-slate-800 dark:text-slate-100 focus:border-blue-700 dark:focus:border-blue-500 focus:outline-none"
+            className="max-w-[240px] rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 px-3 py-2 text-xs font-semibold text-slate-800 dark:text-slate-100 focus:border-blue-700 dark:focus:border-blue-500 focus:outline-none"
           >
             <option value="master">المهارة الشاملة (Master Skill)</option>
             {allSkills.map((sk) => (
@@ -705,7 +730,7 @@ export function ChatGptLab({
             ) : (
               <>
                 <Copy className="h-3.5 w-3.5" />
-                <span>1. نسخ المهارة لـ ChatGPT</span>
+                <span>1. نسخ المهارة للنموذج النشط</span>
               </>
             )}
           </button>
@@ -804,10 +829,44 @@ export function ChatGptLab({
               onChange={(e) => onUpdateConfig({ modelProfile: e.target.value as ModelProfileId })}
               className="w-full rounded-lg border border-slate-300 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 px-2.5 py-1.5 text-xs font-semibold text-slate-900 dark:text-slate-100"
             >
-              <option value="universal">عام (ChatGPT / Claude / Gemini)</option>
-              <option value="reasoning">تفكير عميق (o3 / DeepSeek R1)</option>
-              <option value="coding-ide">أدوات الكود (Cursor / Claude Code)</option>
-              <option value="compact-local">مضغوط محلي (Ollama / Qwen Micro-DSL)</option>
+              <optgroup label="الفئات الأساسية الموصى بها">
+                <option value="universal">عام (Frontier Universal)</option>
+                <option value="reasoning">تفكير عميق واستدلال (o3 / DeepSeek R1 / o4)</option>
+                <option value="coding-ide">أدوات البرمجة (Cursor / Claude Code / Aider)</option>
+                <option value="compact-local">مضغوط محلي (Ollama / Qwen / Micro-DSL)</option>
+              </optgroup>
+              <optgroup label="عائلات النماذج الكبرى (تركيز خاص)">
+                <option value="openai-frontier">سلسلة GPT (OpenAI)</option>
+                <option value="anthropic-frontier">سلسلة Claude (Anthropic)</option>
+                <option value="gemini-3-pro">سلسلة Gemini (Google)</option>
+                <option value="deepseek-frontier">سلسلة DeepSeek (أوبن سورس)</option>
+                <option value="llama-meta">سلسلة Llama (Meta)</option>
+                <option value="qwen-alibaba">سلسلة Qwen (Alibaba)</option>
+              </optgroup>
+              <optgroup label="النماذج الرائدة (1–15)">
+                <option value="gpt-astra-6">1. GPT-6 Astra — وكلاء واستخدام الكمبيوتر</option>
+                <option value="claude-sonnet-5">2. Claude Sonnet 5 — كتابة واستدلال</option>
+                <option value="gemini-3-pro">3. Gemini 3 Pro — متعدد الوسائط وسياق ضخم</option>
+                <option value="gpt-56-sol">4. GPT-5.6 Sol — نموذج رائد شامل</option>
+                <option value="grok-45">5. Grok 4.5 — أفضل قيمة في الفئة الرائدة</option>
+                <option value="deepseek-v4-pro">6. DeepSeek V4 Pro — أفضل مفتوح الأوزان</option>
+                <option value="gpt-56-Luna">7. GPT-5.6 Luna — الأرخص من عائلة Frontier</option>
+                <option value="claude-haiku-45">8. Claude Haiku 4.5 — اقتصادي من Anthropic</option>
+                <option value="gemini-35-flash">9. Gemini 3.5 Flash — أفضل نموذج سريع</option>
+                <option value="gpt-image-flare">10. GPT Image 2.5 Flare — للصور والرسوم</option>
+                <option value="nano-banana-pro">11. Nano Banana Pro — بديل الصور</option>
+                <option value="deepseek-v4-flash">12. DeepSeek V4 Flash — الأرخص للأعمال الكبيرة</option>
+                <option value="claude-sonnet-46">13. Claude Sonnet 4.6 — بديل مستقر ومجرّب</option>
+                <option value="grok-4-fast">14. Grok 4 Fast — للإجابات السريعة</option>
+                <option value="gemini-31-flash-lite">15. Gemini 3.1 Flash Lite — أرخص فئة سريعة</option>
+              </optgroup>
+              <optgroup label="خمسة نماذج أخرى تستحق المعرفة (16–20)">
+                <option value="claude-fable-51">16. Claude Fable 5.1 — لأصعب مهام الاستدلال</option>
+                <option value="claude-opus-5">17. Claude Opus 5 — كتابة واستدلال بريادة</option>
+                <option value="gemini-31-pro">18. Gemini 3.1 Pro — متصدر الاختبارات المعيارية</option>
+                <option value="grok-46">19. Grok 4.6 — أرخص نموذج رائد حقيقي</option>
+                <option value="gemini-38-flash">20. Gemini 3.8 Flash — أحدث فئة سريعة</option>
+              </optgroup>
             </select>
           </div>
 
@@ -1218,6 +1277,10 @@ export function ChatGptLab({
                 className="w-full rounded-lg border border-slate-300 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 p-3 text-xs leading-relaxed text-slate-900 dark:text-slate-100 font-mono-code placeholder:text-slate-400 focus:border-blue-700 focus:bg-white dark:focus:bg-slate-900 focus:outline-none"
               />
             )}
+
+            <div className="mt-4">
+              <ProfilerSandbox config={config} sampleCode={pastedResponse} />
+            </div>
 
             {auditReport ? (
               <div className="space-y-4 border-t border-slate-200 dark:border-slate-800 pt-4">

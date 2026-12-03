@@ -1,6 +1,7 @@
 import { AlertTriangle, Check, CheckCircle2, Sliders, XCircle } from 'lucide-react';
 import { useMemo, useState } from 'react';
 import type { PlatformTarget, SkillConfig } from '../types/skill';
+import { ProfilerSandbox } from './ProfilerSandbox';
 
 interface RenderBudgetCalculatorProps {
   config: SkillConfig;
@@ -412,6 +413,12 @@ export function RenderBudgetCalculator({
           </div>
         </section>
       </div>
+
+      <ProfilerSandbox
+        config={config}
+        estimatedVramMb={metrics.totalVramMb}
+        estimatedDrawCalls={metrics.totalDrawCalls}
+      />
     </div>
   );
 }
