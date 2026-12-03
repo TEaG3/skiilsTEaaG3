@@ -1,0 +1,6 @@
+{
+  "name": "GameDev AI Skill Forge",
+  "description": "منصة صناعة وفحص مهارة الذكاء الصناعي الشاملة لتطوير الألعاب، الرسوميات الثلاثية، الأنميشن، وتحسين الأداء والريندر عبر ChatGPT وبقية النماذج.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
